@@ -754,3 +754,62 @@ def test_scanner_exact_bluetooth_match_does_not_inherit_router_mac(mock_coordina
         assert scanner.entity_id_address == ble
         assert scanner.area_id == "office"
         assert scanner.name == "Bluetooth proxy"
+
+
+@pytest.mark.parametrize("shadow_mac", ["aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:13", None])
+def test_scanner_uses_exact_shadow_only_as_metadata_fallback(mock_coordinator, mock_remote_scanner, shadow_mac):
+    """Keep user metadata without selecting a shadow address or registry ID."""
+    ble, wifi = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:10"
+    _with_domains(mock_coordinator, {"esp": "esphome", "own": "bermuda", "router": "unifi"})
+    esp = SimpleNamespace(
+        id="esp",
+        config_entry_id="esp",
+        name="ESPHome proxy",
+        name_by_user=None,
+        area_id=None,
+        connections={("mac", wifi)},
+    )
+    own = SimpleNamespace(
+        id="own",
+        config_entry_id="own",
+        name="Bermuda shadow",
+        name_by_user="User named proxy",
+        area_id="office",
+        connections={("bluetooth", ble.upper())},
+    )
+    if shadow_mac is not None:
+        own.connections.add(("mac", shadow_mac))
+    router = SimpleNamespace(
+        id="router",
+        config_entry_id="router",
+        name="Router entry",
+        name_by_user=None,
+        area_id=None,
+        connections={("mac", wifi)},
+    )
+    mock_coordinator.dr.async_get_devices.return_value = [own, esp, router]
+    scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
+    scanner._hascanner = mock_remote_scanner
+    scanner.async_as_scanner_resolve_device_entries()
+
+    assert scanner.entry_id == "esp"
+    assert scanner.address_wifi_mac == wifi
+    assert scanner.entity_id_address == wifi
+    assert scanner.name_devreg == "ESPHome proxy"
+    assert scanner.name == "User named proxy"
+    assert scanner.area_id == "office"
+
+    router.area_id = "living_room"
+    esp.name_by_user = "Native user name"
+    scanner.async_as_scanner_resolve_device_entries()
+    assert scanner.area_id == "living_room"
+    assert scanner.name == "Native user name"
+
+    # An owned neighbour in the same lookup window cannot hand us an area.
+    router.area_id = None
+    esp.name_by_user = None
+    own.connections.remove(("bluetooth", ble.upper()))
+    own.connections.add(("bluetooth", "AA:BB:CC:DD:EE:11"))
+    scanner.async_as_scanner_resolve_device_entries()
+    assert scanner.area_id is None
+    assert scanner.name == "ESPHome proxy"
