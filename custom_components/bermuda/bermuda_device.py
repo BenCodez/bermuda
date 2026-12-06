@@ -370,6 +370,15 @@ class BermudaDevice:
             return (entry_id,)
         return tuple(getattr(device, "config_entries", ()) or ())
 
+    def _is_bermuda_registry_entry(self, device) -> bool:
+        """Recognize our own per-scanner entry, not a native shared entry."""
+        hass = getattr(self._coordinator, "hass", None)
+        get_entry = getattr(getattr(hass, "config_entries", None), "async_get_entry", None)
+        if get_entry is None:
+            return False
+        domains = {getattr(get_entry(entry_id), "domain", None) for entry_id in self._registry_entry_ids(device)}
+        return DOMAIN in domains and domains.isdisjoint(SCANNER_DOMAINS)
+
     def _registry_mac_rank(self, device, mac: str, proofs: dict[str, str], manual_id: str | None) -> int:
         """Rank explicit associations before the legacy interface heuristics."""
         if device.id == manual_id:
@@ -419,12 +428,57 @@ class BermudaDevice:
             [candidate for candidate in mac_candidates if candidate[3].id == manual_device.id],
         )
 
-    def _apply_scanner_registry_metadata(self, manual_device, name, name_by_user, area_id) -> None:
+    def _prefer_native_scanner_candidates(self, devices, manual_device, bt_candidates, mac_candidates):
+        """Return primary candidates, area fallbacks and any exact BLE shadow."""
+        if manual_device is not None:
+            return bt_candidates, mac_candidates, mac_candidates, None
+        shadow_metadata = None
+        bermuda_entry_ids = {device.id for device in devices if self._is_bermuda_registry_entry(device)}
+        mac_area_candidates = mac_candidates
+        if bermuda_entry_ids:
+            # A generated Bermuda entry can carry an exact BLE address and a stale
+            # network address. Prefer credible native matches, but don't replace a
+            # shadow with an unrelated router's address or a Bluetooth neighbour.
+            native_mac_candidates = [
+                candidate
+                for candidate in mac_candidates
+                if candidate[3].id not in bermuda_entry_ids
+                and (candidate[0] == -1 or (candidate[1] == 0 and candidate[0] <= 2))
+            ]
+            exact_ble_candidates = [
+                candidate
+                for candidate in bt_candidates
+                if candidate[2].id not in bermuda_entry_ids and candidate[0] == 0
+            ]
+            if native_mac_candidates or exact_ble_candidates:
+                # A router can still supplement the area of the *same* selected
+                # hardware, but cannot supply the primary address or association.
+                mac_area_candidates = [
+                    candidate for candidate in mac_candidates if candidate[3].id not in bermuda_entry_ids
+                ]
+                # Keep explicitly set metadata from an owned entry only as a
+                # last resort, and only when its BLE address identifies this
+                # scanner. Never use the shadow's network address or device ID.
+                shadow_matches = [
+                    candidate
+                    for candidate in bt_candidates
+                    if candidate[2].id in bermuda_entry_ids and candidate[0] == 0
+                ]
+                if shadow_matches:
+                    shadow_metadata = min(shadow_matches, key=lambda c: c[:2])[2]
+                mac_candidates = native_mac_candidates
+                bt_candidates = exact_ble_candidates
+        return bt_candidates, mac_candidates, mac_area_candidates, shadow_metadata
+
+    def _apply_scanner_registry_metadata(self, manual_device, name, name_by_user, area_id, *, shadow=None) -> None:
         """Apply explicit metadata before refreshing existing advert copies."""
         previous = (self.name, self.area_id, self.area_name, self.is_remote_scanner)
         if manual_device is not None:
             name, name_by_user, area_id = manual_device.name, manual_device.name_by_user, manual_device.area_id
             self.entry_id = manual_device.id
+        elif shadow is not None:
+            name_by_user = name_by_user or shadow.name_by_user
+            area_id = area_id or shadow.area_id
         self.name_devreg = name
         self.name_by_user = name_by_user
         self.make_name()
@@ -538,6 +592,9 @@ class BermudaDevice:
                     foreign = 0 if self._from_scanner_integration(devreg_device) else 1
                     mac_candidates.append((rank, foreign, devreg_count, devreg_device, conn[1]))
         bt_candidates, mac_candidates = self._bound_scanner_candidates(manual_device, bt_candidates, mac_candidates)
+        bt_candidates, mac_candidates, mac_area_candidates, shadow_metadata = self._prefer_native_scanner_candidates(
+            devreg_devices, manual_device, bt_candidates, mac_candidates
+        )
         if bt_candidates:
             _rank, _order, scanner_devreg_bt, scanner_devreg_bt_address = min(bt_candidates, key=lambda c: c[:2])
         if mac_candidates:
@@ -608,7 +665,7 @@ class BermudaDevice:
                 # Still no area: another entry for the same hardware (the
                 # same MAC) may have one - the user put the device in a room
                 # once, on whichever integration's page they found it.
-                for cand in sorted(mac_candidates, key=lambda c: c[:3]):
+                for cand in sorted(mac_area_candidates, key=lambda c: c[:3]):
                     if cand[4].lower() == str(scanner_devreg_mac_address).lower() and cand[3].area_id:
                         _area_id = cand[3].area_id
                         break
@@ -663,7 +720,11 @@ class BermudaDevice:
         # Bluetooth metadata remains the legacy preference unless the user has
         # explicitly bound this source to a different device registry entry.
         self._apply_scanner_registry_metadata(
-            manual_device, _mac_name or _bt_name, _bt_name_by_user or _mac_name_by_user, _area_id
+            manual_device,
+            _mac_name or _bt_name,
+            _bt_name_by_user or _mac_name_by_user,
+            _area_id,
+            shadow=shadow_metadata,
         )
         if manual_device is not None:
             self.scanner_binding["device_registry_id"] = manual_device.id
