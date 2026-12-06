@@ -428,6 +428,37 @@ class BermudaDevice:
             [candidate for candidate in mac_candidates if candidate[3].id == manual_device.id],
         )
 
+    def _prefer_native_scanner_candidates(self, devices, manual_device, bt_candidates, mac_candidates):
+        """Return primary candidates and the same-network area fallbacks."""
+        if manual_device is not None:
+            return bt_candidates, mac_candidates, mac_candidates
+        bermuda_entry_ids = {device.id for device in devices if self._is_bermuda_registry_entry(device)}
+        mac_area_candidates = mac_candidates
+        if bermuda_entry_ids:
+            # A generated Bermuda entry can carry an exact BLE address and a stale
+            # network address. Prefer credible native matches, but don't replace a
+            # shadow with an unrelated router's address or a Bluetooth neighbour.
+            native_mac_candidates = [
+                candidate
+                for candidate in mac_candidates
+                if candidate[3].id not in bermuda_entry_ids
+                and (candidate[0] == -1 or (candidate[1] == 0 and candidate[0] <= 2))
+            ]
+            exact_ble_candidates = [
+                candidate
+                for candidate in bt_candidates
+                if candidate[2].id not in bermuda_entry_ids and candidate[0] == 0
+            ]
+            if native_mac_candidates or exact_ble_candidates:
+                # A router can still supplement the area of the *same* selected
+                # hardware, but cannot supply the primary address or association.
+                mac_area_candidates = [
+                    candidate for candidate in mac_candidates if candidate[3].id not in bermuda_entry_ids
+                ]
+                mac_candidates = native_mac_candidates
+                bt_candidates = exact_ble_candidates
+        return bt_candidates, mac_candidates, mac_area_candidates
+
     def _apply_scanner_registry_metadata(self, manual_device, name, name_by_user, area_id) -> None:
         """Apply explicit metadata before refreshing existing advert copies."""
         previous = (self.name, self.area_id, self.area_name, self.is_remote_scanner)
@@ -530,14 +561,11 @@ class BermudaDevice:
         # own name ("linux") and no area (#722).
         bt_candidates: list[tuple[int, int, Any, str]] = []
         mac_candidates: list[tuple[int, int, int, Any, str]] = []
-        bermuda_entry_ids: set[str] = set()
         selected_proof = "manual" if manual_device is not None else "legacy_mac_offset"
         for devreg_device in devreg_devices:
             devreg_count += 1
             # _LOGGER.debug("DevregScanner: %s", devreg_device)
             devreg_stringlist += f"** {devreg_device.name_by_user or devreg_device.name}\n"
-            if self._is_bermuda_registry_entry(devreg_device):
-                bermuda_entry_ids.add(devreg_device.id)
             for conn in devreg_device.connections:
                 if conn[0] == "bluetooth":
                     # Bluetooth component's device!
@@ -550,30 +578,9 @@ class BermudaDevice:
                     foreign = 0 if self._from_scanner_integration(devreg_device) else 1
                     mac_candidates.append((rank, foreign, devreg_count, devreg_device, conn[1]))
         bt_candidates, mac_candidates = self._bound_scanner_candidates(manual_device, bt_candidates, mac_candidates)
-        mac_area_candidates = mac_candidates
-        if manual_device is None and bermuda_entry_ids:
-            # A generated Bermuda entry can carry an exact BLE address and a stale
-            # network address. Prefer credible native matches, but don't replace a
-            # shadow with an unrelated router's address or a Bluetooth neighbour.
-            native_mac_candidates = [
-                candidate
-                for candidate in mac_candidates
-                if candidate[3].id not in bermuda_entry_ids
-                and (candidate[0] == -1 or (candidate[1] == 0 and candidate[0] <= 2))
-            ]
-            exact_ble_candidates = [
-                candidate
-                for candidate in bt_candidates
-                if candidate[2].id not in bermuda_entry_ids and candidate[0] == 0
-            ]
-            if native_mac_candidates or exact_ble_candidates:
-                # A router can still supplement the area of the *same* selected
-                # hardware, but cannot supply the primary address or association.
-                mac_area_candidates = [
-                    candidate for candidate in mac_candidates if candidate[3].id not in bermuda_entry_ids
-                ]
-                mac_candidates = native_mac_candidates
-                bt_candidates = exact_ble_candidates
+        bt_candidates, mac_candidates, mac_area_candidates = self._prefer_native_scanner_candidates(
+            devreg_devices, manual_device, bt_candidates, mac_candidates
+        )
         if bt_candidates:
             _rank, _order, scanner_devreg_bt, scanner_devreg_bt_address = min(bt_candidates, key=lambda c: c[:2])
         if mac_candidates:
