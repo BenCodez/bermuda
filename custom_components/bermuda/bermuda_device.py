@@ -1041,8 +1041,10 @@ class BermudaDevice:
         if _want_name_update:
             self.make_name()
 
-        # ==== Check manfuacturer data (type 0xFF)
-        for manudict in advert.manufacturer_data:
+        # ==== Check manufacturer data (type 0xFF)
+        # Advert history is newest-first. Apply older entries first so we still
+        # process every payload but keep the latest iBeacon identity.
+        for manudict in reversed(advert.manufacturer_data):
             for company_code, man_data in manudict.items():
                 name, generic = self._coordinator.get_manufacturer_from_id(company_code)
                 if name and (self.manufacturer is None or not generic):
