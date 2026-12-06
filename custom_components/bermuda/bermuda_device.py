@@ -142,6 +142,7 @@ class BermudaDevice:
         self.beacon_major: str | None = None
         self.beacon_minor: str | None = None
         self.beacon_power: float | None = None
+        self._beacon_stamp: float | None = None
 
         self.entry_id: str | None = None  # used for scanner devices
         self.create_sensor: bool = False  # Create/update a sensor for this device
@@ -1041,57 +1042,45 @@ class BermudaDevice:
         if _want_name_update:
             self.make_name()
 
-        # ==== Check manfuacturer data (type 0xFF)
+        # Keep manufacturer-name discovery independent of iBeacon identity.
         for manudict in advert.manufacturer_data:
-            for company_code, man_data in manudict.items():
+            for company_code in manudict:
                 name, generic = self._coordinator.get_manufacturer_from_id(company_code)
                 if name and (self.manufacturer is None or not generic):
                     self.manufacturer = name
 
-                if company_code == 0x004C:  # 76 Apple Inc
-                    if man_data[:1] == b"\x02":  # iBeacon: Almost always 0x0215, but 0x15 is the length part
-                        # iBeacon / UUID Support
+    def process_ibeacon_data(self, manufacturer_data: dict[int, bytes], stamp: float) -> None:
+        """Apply a valid iBeacon packet if it is the newest seen for this source MAC."""
+        man_data = manufacturer_data.get(0x004C, b"")
+        # Some legitimate iBeacons omit the optional transmit power byte (#466).
+        if len(man_data) < 22 or man_data[:1] != b"\x02":
+            return
+        if self._beacon_stamp is not None and stamp < self._beacon_stamp:
+            return
 
-                        # Bermuda supports iBeacons by creating a "metadevice", which
-                        # looks just like any other Bermuda device, but its address is
-                        # the iBeacon full uuid_maj_min and it has helpers that gather
-                        # together the advertisements from a set of source_devices - this
-                        # device instance is about to become just such a metadevice.source_device
+        self._beacon_stamp = stamp
+        uuid = man_data[2:18].hex()
+        major = str(int.from_bytes(man_data[18:20], byteorder="big"))
+        minor = str(int.from_bytes(man_data[20:22], byteorder="big"))
+        unique_id = f"{uuid}_{major}_{minor}"
+        power = int.from_bytes(man_data[22:23], signed=True) if len(man_data) >= 23 else None
+        if unique_id == self.beacon_unique_id and (power is None or power == self.beacon_power):
+            # A tracked MAC can outlive its pruned, untracked iBeacon metadevice.
+            if unique_id not in self._coordinator.metadevices:
+                self._coordinator.register_ibeacon_source(self)
+            return
 
-                        # At least one(!) iBeacon out there sends only 22 bytes (it has no tx_power field)
-                        # which is weird. So Let's just decode what we can that exists, and blindly proceed
-                        # otherwise. We could reject it, but it can still be useful, so...
-                        if len(man_data) >= 22:
-                            # Proper iBeacon packet has 23 bytes.
-                            self.metadevice_type.add(METADEVICE_TYPE_IBEACON_SOURCE)
-                            self.beacon_uuid = man_data[2:18].hex().lower()
-                            self.beacon_major = str(int.from_bytes(man_data[18:20], byteorder="big"))
-                            self.beacon_minor = str(int.from_bytes(man_data[20:22], byteorder="big"))
-                        if len(man_data) >= 23:
-                            # There really is at least one out there that lacks this! See #466
-                            self.beacon_power = int.from_bytes([man_data[22]], signed=True)
-
-                        # The irony of adding major/minor is that the
-                        # UniversallyUniqueIDentifier is not even unique
-                        # locally, so we need to make one :-)
-
-                        if len(man_data) < 22:
-                            # Too short to hold the uuid, major and minor: there is no
-                            # id to make, and registering it would create a bogus
-                            # "None_None_None" beacon metadevice.
-                            continue
-                        self.beacon_unique_id = f"{self.beacon_uuid}_{self.beacon_major}_{self.beacon_minor}"
-                        # Note: it's possible that a device sends multiple
-                        # beacons. We are only going to process the latest
-                        # one in any single update cycle, so we ignore that
-                        # possibility for now. Given we re-process completely
-                        # each cycle it should *just work*, for the most part.
-
-                        # Create a metadevice for this beacon. Metadevices get updated
-                        # after all adverts are processed and distances etc are calculated
-                        # for the sources.
-                        self.make_name()
-                        self._coordinator.register_ibeacon_source(self)
+        # A short packet for the same identity retains its last known power;
+        # a different identity must not inherit power from the previous one.
+        if power is not None or unique_id != self.beacon_unique_id:
+            self.beacon_power = power
+        self.metadevice_type.add(METADEVICE_TYPE_IBEACON_SOURCE)
+        self.beacon_uuid = uuid
+        self.beacon_major = major
+        self.beacon_minor = minor
+        self.beacon_unique_id = unique_id
+        self.make_name()
+        self._coordinator.register_ibeacon_source(self)
 
     def to_dict(self):
         """Convert class to serialisable dict for dump_devices."""

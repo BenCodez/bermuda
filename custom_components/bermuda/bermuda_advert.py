@@ -246,11 +246,13 @@ class BermudaAdvert:
         if len(self.manufacturer_data) == 0 or self.manufacturer_data[0] != advertisementdata.manufacturer_data:
             self.manufacturer_data.insert(0, advertisementdata.manufacturer_data)
 
-            # If manufacturing data changes, we call the update. This is because iBeacons might change their
-            # sent details, in which case we need to re-match them.
             self._device.process_manufacturer_data(self)
             _want_name_update = True
             del self.manufacturer_data[HIST_KEEP_COUNT:]
+
+        # Compare the current packet across scanners, not this scanner's history.
+        # A packet can restore the active UUID even if unchanged on this scanner.
+        self._device.process_ibeacon_data(advertisementdata.manufacturer_data, self.stamp)
 
         if len(self.service_data) == 0 or self.service_data[0] != advertisementdata.service_data:
             self.service_data.insert(0, advertisementdata.service_data)
