@@ -370,6 +370,15 @@ class BermudaDevice:
             return (entry_id,)
         return tuple(getattr(device, "config_entries", ()) or ())
 
+    def _is_bermuda_registry_entry(self, device) -> bool:
+        """Recognize our own per-scanner entry, not a native shared entry."""
+        hass = getattr(self._coordinator, "hass", None)
+        get_entry = getattr(getattr(hass, "config_entries", None), "async_get_entry", None)
+        if get_entry is None:
+            return False
+        domains = {getattr(get_entry(entry_id), "domain", None) for entry_id in self._registry_entry_ids(device)}
+        return DOMAIN in domains and domains.isdisjoint(SCANNER_DOMAINS)
+
     def _registry_mac_rank(self, device, mac: str, proofs: dict[str, str], manual_id: str | None) -> int:
         """Rank explicit associations before the legacy interface heuristics."""
         if device.id == manual_id:
@@ -521,11 +530,14 @@ class BermudaDevice:
         # own name ("linux") and no area (#722).
         bt_candidates: list[tuple[int, int, Any, str]] = []
         mac_candidates: list[tuple[int, int, int, Any, str]] = []
+        bermuda_entry_ids: set[str] = set()
         selected_proof = "manual" if manual_device is not None else "legacy_mac_offset"
         for devreg_device in devreg_devices:
             devreg_count += 1
             # _LOGGER.debug("DevregScanner: %s", devreg_device)
             devreg_stringlist += f"** {devreg_device.name_by_user or devreg_device.name}\n"
+            if self._is_bermuda_registry_entry(devreg_device):
+                bermuda_entry_ids.add(devreg_device.id)
             for conn in devreg_device.connections:
                 if conn[0] == "bluetooth":
                     # Bluetooth component's device!
@@ -538,6 +550,22 @@ class BermudaDevice:
                     foreign = 0 if self._from_scanner_integration(devreg_device) else 1
                     mac_candidates.append((rank, foreign, devreg_count, devreg_device, conn[1]))
         bt_candidates, mac_candidates = self._bound_scanner_candidates(manual_device, bt_candidates, mac_candidates)
+        if manual_device is None and bermuda_entry_ids:
+            # A generated Bermuda entry can carry an exact BLE address and a stale
+            # network address. Demote it only when there is an eligible native
+            # alternative, so a router or an unrelated offset cannot displace it.
+            native_mac = any(
+                device.id not in bermuda_entry_ids and (rank == -1 or (foreign == 0 and rank <= 2))
+                for rank, foreign, _, device, _ in mac_candidates
+            )
+            native_ble = any(rank == 0 and device.id not in bermuda_entry_ids for rank, _, device, _ in bt_candidates)
+            if native_ble or native_mac:
+                mac_candidates = [candidate for candidate in mac_candidates if candidate[3].id not in bermuda_entry_ids]
+                bt_candidates = [
+                    candidate
+                    for candidate in bt_candidates
+                    if candidate[2].id not in bermuda_entry_ids and candidate[0] == 0
+                ]
         if bt_candidates:
             _rank, _order, scanner_devreg_bt, scanner_devreg_bt_address = min(bt_candidates, key=lambda c: c[:2])
         if mac_candidates:
