@@ -703,3 +703,34 @@ def test_scanner_keeps_frozen_range_identity_after_native_receiver_appears(mock_
     assert scanner.address_wifi_mac == wifi
     assert scanner.area_id == "office"
     assert range_id(range_view) == f"tag_{stale_mac}_range"
+
+
+def test_scanner_exact_bluetooth_match_does_not_inherit_router_mac(mock_coordinator, mock_remote_scanner):
+    """The router may not become the winner when an owned shadow is filtered out."""
+    from itertools import permutations
+
+    ble, stale_mac, router_mac = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:13", "aa:bb:cc:dd:ee:10"
+    _with_domains(mock_coordinator, {"e-bt": "bluetooth", "e-own": "bermuda", "e-router": "unifi"})
+    bt = SimpleNamespace(
+        id="bt", config_entry_id="e-bt", name="Bluetooth proxy", name_by_user=None, area_id="office",
+        connections={("bluetooth", ble.upper())},
+    )
+    own = SimpleNamespace(
+        id="own", config_entry_id="e-own", name="Bermuda shadow", name_by_user=None, area_id=None,
+        connections={("bluetooth", ble.upper()), ("mac", stale_mac)},
+    )
+    router = SimpleNamespace(
+        id="router", config_entry_id="e-router", name="Router entry", name_by_user=None, area_id="outside",
+        connections={("mac", router_mac)},
+    )
+    for order in permutations((bt, own, router)):
+        mock_coordinator.dr.async_get_devices.return_value = order
+        scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
+        scanner._hascanner = mock_remote_scanner
+        scanner.async_as_scanner_resolve_device_entries()
+        assert scanner.entry_id == "bt"
+        assert scanner.scanner_binding["device_registry_id"] == "bt"
+        assert scanner.address_wifi_mac is None
+        assert scanner.entity_id_address == ble
+        assert scanner.area_id == "office"
+        assert scanner.name == "Bluetooth proxy"
