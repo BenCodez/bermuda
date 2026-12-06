@@ -550,22 +550,30 @@ class BermudaDevice:
                     foreign = 0 if self._from_scanner_integration(devreg_device) else 1
                     mac_candidates.append((rank, foreign, devreg_count, devreg_device, conn[1]))
         bt_candidates, mac_candidates = self._bound_scanner_candidates(manual_device, bt_candidates, mac_candidates)
+        mac_area_candidates = mac_candidates
         if manual_device is None and bermuda_entry_ids:
             # A generated Bermuda entry can carry an exact BLE address and a stale
-            # network address. Demote it only when there is an eligible native
-            # alternative, so a router or an unrelated offset cannot displace it.
-            native_mac = any(
-                device.id not in bermuda_entry_ids and (rank == -1 or (foreign == 0 and rank <= 2))
-                for rank, foreign, _, device, _ in mac_candidates
-            )
-            native_ble = any(rank == 0 and device.id not in bermuda_entry_ids for rank, _, device, _ in bt_candidates)
-            if native_ble or native_mac:
-                mac_candidates = [candidate for candidate in mac_candidates if candidate[3].id not in bermuda_entry_ids]
-                bt_candidates = [
-                    candidate
-                    for candidate in bt_candidates
-                    if candidate[2].id not in bermuda_entry_ids and candidate[0] == 0
+            # network address. Prefer credible native matches, but don't replace a
+            # shadow with an unrelated router's address or a Bluetooth neighbour.
+            native_mac_candidates = [
+                candidate
+                for candidate in mac_candidates
+                if candidate[3].id not in bermuda_entry_ids
+                and (candidate[0] == -1 or (candidate[1] == 0 and candidate[0] <= 2))
+            ]
+            exact_ble_candidates = [
+                candidate
+                for candidate in bt_candidates
+                if candidate[2].id not in bermuda_entry_ids and candidate[0] == 0
+            ]
+            if native_mac_candidates or exact_ble_candidates:
+                # A router can still supplement the area of the *same* selected
+                # hardware, but cannot supply the primary address or association.
+                mac_area_candidates = [
+                    candidate for candidate in mac_candidates if candidate[3].id not in bermuda_entry_ids
                 ]
+                mac_candidates = native_mac_candidates
+                bt_candidates = exact_ble_candidates
         if bt_candidates:
             _rank, _order, scanner_devreg_bt, scanner_devreg_bt_address = min(bt_candidates, key=lambda c: c[:2])
         if mac_candidates:
@@ -636,7 +644,7 @@ class BermudaDevice:
                 # Still no area: another entry for the same hardware (the
                 # same MAC) may have one - the user put the device in a room
                 # once, on whichever integration's page they found it.
-                for cand in sorted(mac_candidates, key=lambda c: c[:3]):
+                for cand in sorted(mac_area_candidates, key=lambda c: c[:3]):
                     if cand[4].lower() == str(scanner_devreg_mac_address).lower() and cand[3].area_id:
                         _area_id = cand[3].area_id
                         break
