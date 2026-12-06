@@ -628,17 +628,13 @@ def test_scanner_prefers_native_registry_metadata_over_bermuda_shadow(
 
     esp = device("esp", "e-esp", "ESPHome proxy", "office", {("mac", wifi)})
     bt = device("bt", "e-bt", "Bluetooth proxy", None, {("bluetooth", ble.upper())})
-    own = device(
-        "own", "e-own", "Bermuda shadow", None, {("bluetooth", ble.upper()), ("mac", shadow_mac)}
-    )
+    own = device("own", "e-own", "Bermuda shadow", None, {("bluetooth", ble.upper()), ("mac", shadow_mac)})
     if association == "esphome_bluetooth_mac":
         mock_coordinator.hass.config_entries.async_entries.return_value = [
             SimpleNamespace(entry_id="e-esp", unique_id=wifi, data={"bluetooth_mac_address": ble}),
         ]
     elif association == "manual":
-        mock_coordinator.options = {
-            "measurement_toolkit": {"scanner_bindings": {ble: {"device_registry_id": "esp"}}}
-        }
+        mock_coordinator.options = {"measurement_toolkit": {"scanner_bindings": {ble: {"device_registry_id": "esp"}}}}
         mock_coordinator.dr.async_get.return_value = esp
 
     for order in permutations((esp, bt, own)):
@@ -673,15 +669,27 @@ def test_scanner_keeps_frozen_range_identity_after_native_receiver_appears(mock_
     ble, wifi, stale_mac = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:13"
     _with_domains(mock_coordinator, {"e-esp": "esphome", "e-own": "bermuda", "e-router": "unifi"})
     own = SimpleNamespace(
-        id="own", config_entry_id="e-own", name="Bermuda shadow", name_by_user=None, area_id=None,
+        id="own",
+        config_entry_id="e-own",
+        name="Bermuda shadow",
+        name_by_user=None,
+        area_id=None,
         connections={("bluetooth", ble.upper()), ("mac", stale_mac)},
     )
     esp = SimpleNamespace(
-        id="esp", config_entry_id="e-esp", name="ESPHome proxy", name_by_user=None, area_id="office",
+        id="esp",
+        config_entry_id="e-esp",
+        name="ESPHome proxy",
+        name_by_user=None,
+        area_id="office",
         connections={("mac", wifi)},
     )
     router = SimpleNamespace(
-        id="router", config_entry_id="e-router", name="Router entry", name_by_user=None, area_id=None,
+        id="router",
+        config_entry_id="e-router",
+        name="Router entry",
+        name_by_user=None,
+        area_id=None,
         connections={("mac", wifi)},
     )
     scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
@@ -712,15 +720,27 @@ def test_scanner_exact_bluetooth_match_does_not_inherit_router_mac(mock_coordina
     ble, stale_mac, router_mac = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:13", "aa:bb:cc:dd:ee:10"
     _with_domains(mock_coordinator, {"e-bt": "bluetooth", "e-own": "bermuda", "e-router": "unifi"})
     bt = SimpleNamespace(
-        id="bt", config_entry_id="e-bt", name="Bluetooth proxy", name_by_user=None, area_id="office",
+        id="bt",
+        config_entry_id="e-bt",
+        name="Bluetooth proxy",
+        name_by_user=None,
+        area_id="office",
         connections={("bluetooth", ble.upper())},
     )
     own = SimpleNamespace(
-        id="own", config_entry_id="e-own", name="Bermuda shadow", name_by_user=None, area_id=None,
+        id="own",
+        config_entry_id="e-own",
+        name="Bermuda shadow",
+        name_by_user=None,
+        area_id=None,
         connections={("bluetooth", ble.upper()), ("mac", stale_mac)},
     )
     router = SimpleNamespace(
-        id="router", config_entry_id="e-router", name="Router entry", name_by_user=None, area_id="outside",
+        id="router",
+        config_entry_id="e-router",
+        name="Router entry",
+        name_by_user=None,
+        area_id="outside",
         connections={("mac", router_mac)},
     )
     for order in permutations((bt, own, router)):
