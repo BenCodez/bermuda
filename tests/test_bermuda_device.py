@@ -606,3 +606,210 @@ def test_scanner_integration_is_read_from_config_entry_id_on_current_cores(mock_
     # An older core: no config_entry_id, the set of entries is read instead.
     assert scanner._from_scanner_integration(SimpleNamespace(config_entries={"e-tp"})) is False
     assert scanner._from_scanner_integration(SimpleNamespace(config_entries={"e-tp", "e-esp"})) is True
+
+
+@pytest.mark.parametrize("shadow_mac", ["aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:13"])
+@pytest.mark.parametrize("association", ["heuristic", "esphome_bluetooth_mac", "manual"])
+@pytest.mark.parametrize("legacy_registry", [False, True])
+def test_scanner_prefers_native_registry_metadata_over_bermuda_shadow(
+    mock_coordinator, mock_remote_scanner, shadow_mac, association, legacy_registry
+):
+    """The generated device must not win by exact BLE address or registry order."""
+    from itertools import permutations
+
+    ble, wifi = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:10"
+    _with_domains(mock_coordinator, {"e-esp": "esphome", "e-bt": "bluetooth", "e-own": "bermuda"})
+
+    def device(device_id, config_id, name, area, connections):
+        config = {"config_entries": {config_id}} if legacy_registry else {"config_entry_id": config_id}
+        return SimpleNamespace(
+            id=device_id, name=name, name_by_user=None, area_id=area, connections=connections, **config
+        )
+
+    esp = device("esp", "e-esp", "ESPHome proxy", "office", {("mac", wifi)})
+    bt = device("bt", "e-bt", "Bluetooth proxy", None, {("bluetooth", ble.upper())})
+    own = device("own", "e-own", "Bermuda shadow", None, {("bluetooth", ble.upper()), ("mac", shadow_mac)})
+    if association == "esphome_bluetooth_mac":
+        mock_coordinator.hass.config_entries.async_entries.return_value = [
+            SimpleNamespace(entry_id="e-esp", unique_id=wifi, data={"bluetooth_mac_address": ble}),
+        ]
+    elif association == "manual":
+        mock_coordinator.options = {"measurement_toolkit": {"scanner_bindings": {ble: {"device_registry_id": "esp"}}}}
+        mock_coordinator.dr.async_get.return_value = esp
+
+    for order in permutations((esp, bt, own)):
+        mock_coordinator.dr.async_get_devices.return_value = order
+        scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
+        scanner._hascanner = mock_remote_scanner
+        scanner.async_as_scanner_resolve_device_entries()
+
+        assert scanner.scanner_binding["device_registry_id"] == "esp"
+        assert scanner.scanner_binding["method"] == ("legacy_mac_offset" if association == "heuristic" else association)
+        assert scanner.entry_id == ("esp" if association == "manual" else "bt")
+        assert scanner.address_ble_mac == ble
+        assert scanner.address_wifi_mac == wifi
+        assert scanner.name_devreg == "ESPHome proxy"
+        assert scanner.area_id == "office"
+        assert scanner.entity_id_address == wifi
+
+    # The real Bluetooth entry still wins user metadata over ESPHome. Manual
+    # binding intentionally owns both interface choices instead.
+    bt.area_id = "living_room"
+    bt.name_by_user = "User named proxy"
+    scanner.async_as_scanner_resolve_device_entries()
+    assert scanner.area_id == ("office" if association == "manual" else "living_room")
+    assert scanner.name == ("ESPHome proxy" if association == "manual" else "User named proxy")
+    assert scanner.entity_id_address == wifi
+
+
+def test_scanner_keeps_frozen_range_identity_after_native_receiver_appears(mock_coordinator, mock_remote_scanner):
+    """Keep the only-self fallback and the original sensor ID after re-resolution."""
+    from custom_components.bermuda.sensor import BermudaSensorScannerRange
+
+    ble, wifi, stale_mac = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:13"
+    _with_domains(mock_coordinator, {"e-esp": "esphome", "e-own": "bermuda", "e-router": "unifi"})
+    own = SimpleNamespace(
+        id="own",
+        config_entry_id="e-own",
+        name="Bermuda shadow",
+        name_by_user=None,
+        area_id=None,
+        connections={("bluetooth", ble.upper()), ("mac", stale_mac)},
+    )
+    esp = SimpleNamespace(
+        id="esp",
+        config_entry_id="e-esp",
+        name="ESPHome proxy",
+        name_by_user=None,
+        area_id="office",
+        connections={("mac", wifi)},
+    )
+    router = SimpleNamespace(
+        id="router",
+        config_entry_id="e-router",
+        name="Router entry",
+        name_by_user=None,
+        area_id=None,
+        connections={("mac", wifi)},
+    )
+    scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
+    scanner._hascanner = mock_remote_scanner
+    range_view = SimpleNamespace(_device=SimpleNamespace(unique_id="tag"), _scanner=scanner)
+    range_id = BermudaSensorScannerRange.unique_id.fget
+
+    for entries in ((own,), (router, own)):
+        mock_coordinator.dr.async_get_devices.return_value = entries
+        scanner.async_as_scanner_resolve_device_entries()
+        assert scanner.entry_id == "own"
+        assert scanner.address_wifi_mac == stale_mac
+        assert range_id(range_view) == f"tag_{stale_mac}_range"
+
+    mock_coordinator.dr.async_get_devices.return_value = (router, own, esp)
+    scanner.async_as_scanner_resolve_device_entries()
+    assert scanner.entry_id == "esp"
+    assert scanner.scanner_binding["device_registry_id"] == "esp"
+    assert scanner.address_wifi_mac == wifi
+    assert scanner.area_id == "office"
+    assert range_id(range_view) == f"tag_{stale_mac}_range"
+
+
+def test_scanner_exact_bluetooth_match_does_not_inherit_router_mac(mock_coordinator, mock_remote_scanner):
+    """The router may not become the winner when an owned shadow is filtered out."""
+    from itertools import permutations
+
+    ble, stale_mac, router_mac = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:13", "aa:bb:cc:dd:ee:10"
+    _with_domains(mock_coordinator, {"e-bt": "bluetooth", "e-own": "bermuda", "e-router": "unifi"})
+    bt = SimpleNamespace(
+        id="bt",
+        config_entry_id="e-bt",
+        name="Bluetooth proxy",
+        name_by_user=None,
+        area_id="office",
+        connections={("bluetooth", ble.upper())},
+    )
+    own = SimpleNamespace(
+        id="own",
+        config_entry_id="e-own",
+        name="Bermuda shadow",
+        name_by_user=None,
+        area_id=None,
+        connections={("bluetooth", ble.upper()), ("mac", stale_mac)},
+    )
+    router = SimpleNamespace(
+        id="router",
+        config_entry_id="e-router",
+        name="Router entry",
+        name_by_user=None,
+        area_id="outside",
+        connections={("mac", router_mac)},
+    )
+    for order in permutations((bt, own, router)):
+        mock_coordinator.dr.async_get_devices.return_value = order
+        scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
+        scanner._hascanner = mock_remote_scanner
+        scanner.async_as_scanner_resolve_device_entries()
+        assert scanner.entry_id == "bt"
+        assert scanner.scanner_binding["device_registry_id"] == "bt"
+        assert scanner.address_wifi_mac is None
+        assert scanner.entity_id_address == ble
+        assert scanner.area_id == "office"
+        assert scanner.name == "Bluetooth proxy"
+
+
+@pytest.mark.parametrize("shadow_mac", ["aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:13", None])
+def test_scanner_uses_exact_shadow_only_as_metadata_fallback(mock_coordinator, mock_remote_scanner, shadow_mac):
+    """Keep user metadata without selecting a shadow address or registry ID."""
+    ble, wifi = "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:10"
+    _with_domains(mock_coordinator, {"esp": "esphome", "own": "bermuda", "router": "unifi"})
+    esp = SimpleNamespace(
+        id="esp",
+        config_entry_id="esp",
+        name="ESPHome proxy",
+        name_by_user=None,
+        area_id=None,
+        connections={("mac", wifi)},
+    )
+    own = SimpleNamespace(
+        id="own",
+        config_entry_id="own",
+        name="Bermuda shadow",
+        name_by_user="User named proxy",
+        area_id="office",
+        connections={("bluetooth", ble.upper())},
+    )
+    if shadow_mac is not None:
+        own.connections.add(("mac", shadow_mac))
+    router = SimpleNamespace(
+        id="router",
+        config_entry_id="router",
+        name="Router entry",
+        name_by_user=None,
+        area_id=None,
+        connections={("mac", wifi)},
+    )
+    mock_coordinator.dr.async_get_devices.return_value = [own, esp, router]
+    scanner = BermudaDevice(address=ble, coordinator=mock_coordinator)
+    scanner._hascanner = mock_remote_scanner
+    scanner.async_as_scanner_resolve_device_entries()
+
+    assert scanner.entry_id == "esp"
+    assert scanner.address_wifi_mac == wifi
+    assert scanner.entity_id_address == wifi
+    assert scanner.name_devreg == "ESPHome proxy"
+    assert scanner.name == "User named proxy"
+    assert scanner.area_id == "office"
+
+    router.area_id = "living_room"
+    esp.name_by_user = "Native user name"
+    scanner.async_as_scanner_resolve_device_entries()
+    assert scanner.area_id == "living_room"
+    assert scanner.name == "Native user name"
+
+    # An owned neighbour in the same lookup window cannot hand us an area.
+    router.area_id = None
+    esp.name_by_user = None
+    own.connections.remove(("bluetooth", ble.upper()))
+    own.connections.add(("bluetooth", "AA:BB:CC:DD:EE:11"))
+    scanner.async_as_scanner_resolve_device_entries()
+    assert scanner.area_id is None
+    assert scanner.name == "ESPHome proxy"
