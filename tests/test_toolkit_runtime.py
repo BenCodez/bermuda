@@ -1025,3 +1025,29 @@ async def test_queued_options_listeners_adopt_latest_entry_options_after_acquiri
             if lock_held:
                 manager._lock.release()
             await asyncio.gather(*[task for task in (first, second) if task is not None], return_exceptions=True)
+
+
+async def test_idle_updates_defer_snapshot_until_diagnostics_and_save_identity(runtime, monkeypatch):
+    manager = runtime.manager
+    # Freeze the capture clock for an exact comparison of the public results.
+    clock = SimpleNamespace(time=lambda: 1000.0)
+    monkeypatch.setattr("custom_components.bermuda.api.time", clock)
+    monkeypatch.setattr("custom_components.bermuda.toolkit.time", clock)
+    snapshot = MagicMock(wraps=manager._snapshot)
+    monkeypatch.setattr(manager, "_snapshot", snapshot)
+    manager._identity_dirty = True
+    manager.after_update(0.01)
+    await manager._background
+    snapshot.assert_not_called()
+    manager.store.async_save.assert_awaited_once()
+    idle = await manager.async_dispatch("diagnostics", {})
+    snapshot.assert_called_once()
+    manager.history.enabled = True
+    manager.after_update(0.01)
+    await manager._background
+    assert snapshot.call_count == 2
+    enabled = await manager.async_dispatch("diagnostics", {})
+    for key in ("observations", "scanners"):
+        assert enabled["diagnostics"][key] == idle["diagnostics"][key]
+    assert enabled["fingerprint_results"] == idle["fingerprint_results"]
+    assert enabled["snapshot"] == idle["snapshot"]

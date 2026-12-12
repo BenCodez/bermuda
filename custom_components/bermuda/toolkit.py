@@ -848,8 +848,36 @@ class ToolkitManager:
             )["rssi_offset"]
         return offsets
 
+    def _needs_background_snapshot(self) -> bool:
+        return bool(
+            self.history.enabled
+            or self.settings["fixed_references"]
+            or self.settings["auto_calibration"]
+            or (self.shadow and self.shadow.state == "active")
+        )
+
+    @staticmethod
+    def _current_rows(snapshot: dict) -> list[dict]:
+        return [
+            row
+            for row in snapshot_observations(snapshot)
+            if row["status"] == "current" and finite_number(row["rssi"]) and finite_number(row["raw_distance"])
+        ]
+
+    def _update_snapshot_summary(self, snapshot: dict, rows: list[dict]) -> None:
+        self._suggestions = {
+            device_id: self.fingerprints.suggest(
+                device_id, [row for row in rows if row["device_id"] == device_id], now=snapshot["captured"]
+            )
+            for device_id in snapshot["devices"]
+        }
+        self._perf["observations"] = len(rows)
+        self._perf["scanners"] = len(snapshot["scanners"])
+
     def _state(self) -> dict:
         snapshot = self._snapshot()
+        if not self._needs_background_snapshot():
+            self._update_snapshot_summary(snapshot, self._current_rows(snapshot))
         for device in self.coordinator.devices.values():
             if getattr(device, "create_sensor", False):
                 self.area_suggestion(device)
@@ -1894,12 +1922,14 @@ class ToolkitManager:
             async with self._lock:
                 if self._closed or not self._available:
                     return
+                if not self._needs_background_snapshot():
+                    if self._identity_dirty:
+                        await self.store.async_save(self._store_payload())
+                        self._identity_dirty = False
+                        self._last_saved = time.time()
+                    return
                 snapshot = self._snapshot()
-                rows = [
-                    row
-                    for row in snapshot_observations(snapshot)
-                    if row["status"] == "current" and finite_number(row["rssi"]) and finite_number(row["raw_distance"])
-                ]
+                rows = self._current_rows(snapshot)
                 now, version = snapshot["captured"], self.version()
                 truth = []
                 for device_id, reference in self.settings["fixed_references"].items():
@@ -1952,14 +1982,7 @@ class ToolkitManager:
                 if self.shadow and self.shadow.state == "active":
                     self._shadow_history.record(rows, captured_at=now, model_version=version, truth=matched_truth)
                     self._feed_shadow()
-                self._suggestions = {
-                    device_id: self.fingerprints.suggest(
-                        device_id, [row for row in rows if row["device_id"] == device_id], now=now
-                    )
-                    for device_id in snapshot["devices"]
-                }
-                self._perf["observations"] = len(rows)
-                self._perf["scanners"] = len(snapshot["scanners"])
+                self._update_snapshot_summary(snapshot, rows)
                 if self.settings["auto_calibration"] and now - self._last_auto >= 30:
                     self._last_auto = now
                     await self._automatic(now)
