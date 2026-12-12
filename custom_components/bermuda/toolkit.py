@@ -876,8 +876,7 @@ class ToolkitManager:
 
     def _state(self) -> dict:
         snapshot = self._snapshot()
-        if not self._needs_background_snapshot():
-            self._update_snapshot_summary(snapshot, self._current_rows(snapshot))
+        self._update_snapshot_summary(snapshot, self._current_rows(snapshot))
         for device in self.coordinator.devices.values():
             if getattr(device, "create_sensor", False):
                 self.area_suggestion(device)
@@ -1924,9 +1923,7 @@ class ToolkitManager:
                     return
                 if not self._needs_background_snapshot():
                     if self._identity_dirty:
-                        await self.store.async_save(self._store_payload())
-                        self._identity_dirty = False
-                        self._last_saved = time.time()
+                        await self._save_recorder_state(time.time())
                     return
                 snapshot = self._snapshot()
                 rows = self._current_rows(snapshot)
@@ -1982,16 +1979,20 @@ class ToolkitManager:
                 if self.shadow and self.shadow.state == "active":
                     self._shadow_history.record(rows, captured_at=now, model_version=version, truth=matched_truth)
                     self._feed_shadow()
-                self._update_snapshot_summary(snapshot, rows)
                 if self.settings["auto_calibration"] and now - self._last_auto >= 30:
                     self._last_auto = now
                     await self._automatic(now)
                 if self._identity_dirty or (self.history.enabled and now - self._last_saved >= 30):
-                    await self.store.async_save(self._store_payload())
-                    self._identity_dirty = False
-                    self._last_saved = now
+                    await self._save_recorder_state(now)
         except (ValueError, RuntimeError, OSError) as error:
             self.last_result = {"reasons": [type(error).__name__], "status": "pending"}
+
+    async def _save_recorder_state(self, now: float) -> None:
+        """Keep identities discovered during a pending write eligible for the next save."""
+        payload = self._store_payload()
+        await self.store.async_save(payload)
+        self._identity_dirty = self._identities != payload["identities"]
+        self._last_saved = now
 
     async def _automatic(self, now: float) -> None:
         rows = self._labelled_rows()
