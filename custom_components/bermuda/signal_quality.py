@@ -48,6 +48,19 @@ class _Policy:
 _POLICIES = {"legacy": _Policy(0, 0, 1), "pet": _Policy(2.0, 12.0, 3), "stationary": _Policy(8.0, 10.0, 4)}
 
 
+def _window_variance(values: list[float]) -> float | None:
+    """Population variance for an already validated, bounded RSSI window."""
+    count = len(values)
+    if count < 3:
+        return None
+    if all(map(float.is_integer, values)):
+        # At most 128 integer samples in [-150, 20]: all intermediate
+        # integer sums and products fit exactly in a binary64 significand.
+        total = sum(values)
+        return (count * math.sumprod(values, values) - total * total) / (count * count)
+    return statistics.pvariance(values)
+
+
 def receiver_quality(
     *,
     noise_db: float | None,
@@ -262,7 +275,7 @@ class FilterState:
             self._last_now = current
         valid = clock_valid and age is not None and age <= self.timeout_s
         values = [row[1] for row in self._raw]
-        variance = statistics.pvariance(values) if len(values) >= 3 else None
+        variance = _window_variance(values)
         noise = math.sqrt(variance) if variance is not None else None
         signal_reliability = 0.0
         if valid:

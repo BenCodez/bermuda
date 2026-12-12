@@ -264,3 +264,37 @@ def test_model_independent_reliability_keeps_signal_evidence_guards(condition):
 def test_invalid_policy_configuration_rejected(mode, window):
     with pytest.raises(ValueError):
         FilterState(mode, window_size=window)
+
+
+@pytest.mark.parametrize("window", [5, 32, 128])
+def test_window_variance_matches_reference_through_eviction_and_reset(window):
+    import statistics
+    from collections import deque
+
+    state = FilterState(window_size=window)
+    expected = deque(maxlen=window)
+    for stamp in range(1, 3 * window + 4):
+        value = -150 + (stamp * 43) % 171
+        if stamp == window:
+            value = -45.125
+        if stamp == 2 * window + 3:
+            state.reset()
+            expected.clear()
+        expected.append(value)
+        variance = statistics.pvariance(expected) if len(expected) >= 3 else None
+        assert state.process(value, stamp, stamp)["variance_db2"] == variance
+        assert state.snapshot(stamp + 0.25)["variance_db2"] == variance
+
+
+def test_invalid_samples_do_not_enter_variance_window():
+    state = FilterState()
+    assert state.snapshot(0)["variance_db2"] is None
+    for stamp, value in enumerate((-150, 20, -45.125), start=1):
+        result = state.process(value, stamp, stamp)
+        if stamp < 3:
+            assert result["variance_db2"] is None
+    variance = result["variance_db2"]
+    for stamp, value in enumerate((-151, 21, True, math.inf, math.nan, 10**400), start=4):
+        rejected = state.process(value, stamp, stamp)
+        assert rejected["samples"] == 3
+        assert rejected["variance_db2"] == variance
