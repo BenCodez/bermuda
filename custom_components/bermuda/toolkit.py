@@ -44,7 +44,14 @@ from .const import (
     SIGNAL_SCANNERS_CHANGED,
 )
 from .fingerprints import FingerprintModel
-from .profiles import effective_model, finite_number, model_version, normalize_toolkit_settings, receiver_value
+from .profiles import (
+    canonical_mac,
+    effective_model,
+    finite_number,
+    model_version,
+    normalize_toolkit_settings,
+    receiver_value,
+)
 from .recording import DiagnosticHistory, validate_truth
 from .replay import ReplayEngine, ShadowSession
 from .signal_quality import FilterState, normalize_source_age
@@ -98,10 +105,9 @@ def _same_options(left: dict, right: dict) -> bool:
 
 def _candidate_identity(identifier: str) -> str:
     """Collapse MAC aliases only in detached candidate identity maps."""
-    canonical = identifier.lower()
-    if canonical == identifier:
+    if identifier.lower() == identifier:
         return identifier
-    return receiver_value({canonical: canonical}, identifier, identifier)
+    return canonical_mac(identifier) or identifier
 
 
 def _fixed_reference_profile(reference: dict, profile: dict) -> dict:
