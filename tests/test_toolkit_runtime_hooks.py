@@ -47,6 +47,7 @@ def make_advert(toolkit=None):
         name_bt_local_name=None,
         create_sensor=True,
         process_manufacturer_data=lambda advert: None,
+        process_ibeacon_data=lambda manufacturer_data, stamp: None,
         make_name=lambda: None,
     )
     scanner = SimpleNamespace(
