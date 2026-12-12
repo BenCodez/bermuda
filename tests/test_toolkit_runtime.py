@@ -1025,3 +1025,67 @@ async def test_queued_options_listeners_adopt_latest_entry_options_after_acquiri
             if lock_held:
                 manager._lock.release()
             await asyncio.gather(*[task for task in (first, second) if task is not None], return_exceptions=True)
+
+
+async def test_idle_updates_defer_snapshot_until_diagnostics_and_save_identity(runtime, monkeypatch):
+    manager = runtime.manager
+    # Freeze the capture clock for an exact comparison of the public results.
+    clock = SimpleNamespace(time=lambda: 1000.0)
+    monkeypatch.setattr("custom_components.bermuda.api.time", clock)
+    monkeypatch.setattr("custom_components.bermuda.toolkit.time", clock)
+    snapshot = MagicMock(wraps=manager._snapshot)
+    monkeypatch.setattr(manager, "_snapshot", snapshot)
+    manager._identity_dirty = True
+    manager.after_update(0.01)
+    await manager._background
+    snapshot.assert_not_called()
+    manager.store.async_save.assert_awaited_once()
+    idle = await manager.async_dispatch("diagnostics", {})
+    snapshot.assert_called_once()
+    manager.history.enabled = True
+    manager.after_update(0.01)
+    await manager._background
+    assert snapshot.call_count == 2
+    enabled = await manager.async_dispatch("diagnostics", {})
+    for key in ("observations", "scanners"):
+        assert enabled["diagnostics"][key] == idle["diagnostics"][key]
+    assert enabled["fingerprint_results"] == idle["fingerprint_results"]
+    assert enabled["snapshot"] == idle["snapshot"]
+
+
+@pytest.mark.parametrize("history_enabled", [False, True])
+async def test_recorder_retries_identity_discovered_during_save(runtime, history_enabled):
+    manager = runtime.manager
+    manager.history.enabled = history_enabled
+    manager._identities_ready = True
+    manager._identity_dirty = True
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_save(_payload):
+        started.set()
+        await release.wait()
+
+    manager.store.async_save.side_effect = delayed_save
+    manager.after_update(0.01)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        manager.scanner_identity(OFFLINE, OFFLINE)
+    finally:
+        release.set()
+        await manager._background
+    assert manager._identity_dirty
+    manager.after_update(0.01)
+    await manager._background
+    assert OFFLINE in manager.store.async_save.await_args.args[0]["identities"]
+    assert not manager._identity_dirty
+
+
+async def test_diagnostics_refresh_after_enabling_history_before_next_batch(runtime):
+    manager = runtime.manager
+    manager.after_update(0.01)
+    await manager._background
+    manager.history.enabled = True
+    state = await manager.async_dispatch("diagnostics", {})
+    rows = snapshot_observations(state["snapshot"])
+    assert state["diagnostics"]["observations"] == sum(row["status"] == "current" for row in rows)
+    assert state["diagnostics"]["scanners"] == len(state["snapshot"]["scanners"])

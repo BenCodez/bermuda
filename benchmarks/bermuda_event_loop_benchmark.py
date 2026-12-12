@@ -15,6 +15,7 @@ Use the same arguments, virtual environment and machine for each revision.
 To run against a second checkout, set PYTHONPATH to its root and pass this
 script's absolute path. The JSON result includes the loaded source path,
 Git revision and checkout status, fixture parameters, and runtime versions.
+Pass --await-background to include the toolkit recorder in each measured cycle.
 """
 
 from __future__ import annotations
@@ -88,6 +89,10 @@ class SyntheticRemoteScanner(BaseHaRemoteScanner):
         self.name = name
         self._packets = packets
         self._stamps = stamps
+
+    def __hash__(self) -> int:
+        """Keep scanner set traversal stable across interpreter processes."""
+        return int(self.source.replace(":", ""), 16)
 
     def time_since_last_detection(self) -> float:
         return 0.0
@@ -297,6 +302,8 @@ async def _run_once(
     cycles: int,
     heartbeat_ms: float,
     inter_cycle_yield_ms: float,
+    *,
+    await_background: bool,
 ) -> RunResult:
     calls = Calls()
     original_model = ToolkitManager.effective_advert_model
@@ -359,6 +366,8 @@ async def _run_once(
                 advance_sources(warmup + cycle)
                 started = perf_counter()
                 coordinator._async_update_data_internal()
+                if await_background and manager._background is not None:
+                    await manager._background
                 cycle_samples.append(perf_counter() - started)
                 await asyncio.sleep(inter_cycle_yield_ms / 1000)
             await asyncio.sleep(heartbeat_ms / 1000)
@@ -424,6 +433,7 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
             args.cycles,
             args.heartbeat_ms,
             args.inter_cycle_yield_ms,
+            await_background=args.await_background,
         )
         for _ in range(args.runs)
     ]
@@ -433,6 +443,7 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
             "scanners": args.scanners,
             "packets_per_cycle": args.devices * args.scanners,
             "fixed_references": args.fixed_references,
+            "await_background": args.await_background,
             "warmup_cycles": args.warmup,
             "measured_cycles_per_run": args.cycles,
             "runs": args.runs,
@@ -450,6 +461,7 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--await-background", action="store_true", help="include completion of toolkit recorder work")
     parser.add_argument("--devices", type=int, default=32)
     parser.add_argument("--scanners", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=20)

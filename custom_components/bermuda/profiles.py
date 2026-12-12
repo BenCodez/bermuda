@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any
 
 from .const import DEFAULT_ATTENUATION, DEFAULT_REF_POWER
@@ -250,6 +252,20 @@ def normalize_toolkit_settings(value: Mapping | None) -> dict:
     return result
 
 
+_MAC_ADDRESS = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+
+
+@lru_cache(maxsize=512)
+def _parse_mac(identifier: str) -> str | None:
+    """Cache only immutable identifiers, never mutable receiver settings."""
+    return identifier.lower() if _MAC_ADDRESS.fullmatch(identifier) else None
+
+
+def canonical_mac(identifier: str) -> str | None:
+    """Return a lowercase MAC or None for opaque IDs, keeping long strings out of the cache."""
+    return _parse_mac(identifier) if len(identifier) == 17 else None
+
+
 def receiver_value(values: Mapping, scanner_id: str, default: Any = None) -> Any:
     """
     Look up a receiver case-insensitively only when it is a MAC address.
@@ -261,13 +277,19 @@ def receiver_value(values: Mapping, scanner_id: str, default: Any = None) -> Any
         return default
     if scanner_id in values:
         return values[scanner_id]
-    parts = scanner_id.split(":")
-    if len(parts) == 6 and all(len(part) == 2 and all(c in "0123456789abcdefABCDEF" for c in part) for part in parts):
-        canonical = scanner_id.lower()
-        matches = [value for key, value in values.items() if isinstance(key, str) and key.lower() == canonical]
-        if len(matches) == 1:
-            return matches[0]
-    return default
+    canonical = canonical_mac(scanner_id)
+    if canonical is None:
+        return default
+    # Mixed-case legacy keys may collide. Only a unique fallback is safe.
+    found = False
+    result = default
+    for key, value in values.items():
+        if isinstance(key, str) and key.lower() == canonical:
+            if found:
+                return default
+            result = value
+            found = True
+    return result
 
 
 def _legacy_power(value: Any) -> float:
