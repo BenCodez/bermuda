@@ -425,3 +425,85 @@ async def test_receiver_object_replacement_refreshes_view_metadata_without_new_s
     assert view.name == replacement.name
     assert source_state(state.advert) == frozen
     assert state.manager._states[(BEACON, SCANNER)].snapshot(state.clock["now"])["samples"] == samples
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_mixed_unique_and_shared_source_groups_preserve_owners(model_runtime, reverse):
+    """Compact single-entry groups must not affect shared-source ordering or state."""
+    state = model_runtime
+    meta = register_alias(state)
+    await profiles(state)
+    coordinator = state.coordinator
+    unique = []
+    for index, selected in enumerate((True, False), start=2):
+        address = f"aa:bb:cc:dd:ee:{index:02x}"
+        state.scanner.stamps[address.upper()] = state.clock["now"]
+        device = BermudaDevice(address, coordinator)
+        device.create_sensor = selected
+        advert = BermudaAdvert(
+            device,
+            AdvertisementData(
+                local_name="Synthetic Unique Source",
+                manufacturer_data={},
+                service_data={},
+                service_uuids=[],
+                tx_power=-59,
+                rssi=-68,
+                platform_data=(),
+            ),
+            coordinator.options,
+            state.scanner,
+        )
+        device.adverts[(address, SCANNER)] = advert
+        device.area_advert = advert
+        coordinator.devices[address] = device
+        unique.append((device, advert))
+    if reverse:
+        coordinator.devices = dict(reversed(list(coordinator.devices.items())))
+    state.manager.prepare_update()
+    view = meta.get_scanner(SCANNER)
+    assert view is not state.advert
+    assert view._source_advert is state.advert
+    assert state.manager._owners == {
+        state.advert: DEVICE,
+        view: BEACON,
+        unique[0][1]: unique[0][0].address,
+    }
+    frozen = [source_state(advert) for _, advert in unique]
+    state.manager.prepare_update()
+    assert meta.get_scanner(SCANNER) is view
+    assert [source_state(advert) for _, advert in unique] == frozen
+    for device, advert in unique:
+        assert device.get_scanner(SCANNER) is advert
+        assert device.area_advert is advert
+    # Promote the alias to the sole tracked owner while leaving both unique
+    # groups unchanged. The source must accept the existing alias pipeline.
+    accepted = view.rssi_distance
+    state.device.create_sensor = False
+    coordinator.options[CONF_DEVICES] = [BEACON.upper()]
+    state.manager.prepare_update()
+    assert meta.get_scanner(SCANNER) is state.advert
+    assert state.advert.rssi_distance == pytest.approx(accepted)
+    assert state.manager._owners == {state.advert: BEACON, unique[0][1]: unique[0][0].address}
+
+
+async def test_single_remaining_alias_rebinds_to_source_without_losing_its_history(model_runtime):
+    """A singleton may be an existing alias view rather than the physical object."""
+    state = model_runtime
+    meta = register_alias(state)
+    await profiles(state)
+    batch(state, rssi=-68)
+    view = meta.get_scanner(SCANNER)
+    meta.area_advert = view
+    old_distance = view.rssi_distance
+    old_history = list(view.hist_distance_by_interval)
+    old_source = source_state(state.advert)
+    state.coordinator.devices.pop(DEVICE)
+    state.coordinator.options[CONF_DEVICES] = [BEACON.upper()]
+    state.manager.prepare_update()
+    assert meta.get_scanner(SCANNER) is state.advert
+    assert meta.area_advert is state.advert
+    assert state.manager._owners == {state.advert: BEACON}
+    assert state.advert.rssi_distance == pytest.approx(old_distance)
+    assert state.advert.hist_distance_by_interval == pytest.approx(old_history)
+    assert source_state(state.advert) == old_source
