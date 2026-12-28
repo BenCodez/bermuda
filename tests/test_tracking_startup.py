@@ -137,6 +137,12 @@ async def stress_reconnects(hass, c, scanners, connect, disconnect, sources, pla
                     await asyncio.sleep(0.03)
             await hass.async_block_till_done()
             assert not failures, (context, failures)
+            if STAGE == "historical-intact" and "join" in step:
+                # Before the fix only replacement scanner objects rejoined the roster.
+                reused = {sources[i] for i in step["join"] if i not in step["replace"]}
+                assert c.scanner_list == expected - reused, context
+                (ROOT / "transition.txt").write_text(f"wave {n}, missing {sorted(reused)}")
+                return
             assert c.scanner_list == expected and c.count_active_scanners() == len(expected), context
             trackers = hass.states.async_all("device_tracker")
             assert len(trackers) == 5 and all(t.state == "home" for t in trackers), context
@@ -153,13 +159,37 @@ async def stress_reconnects(hass, c, scanners, connect, disconnect, sources, pla
         remove()
 
 
+async def check_historical_failure(hass, entry, ready, caplog):
+    """Only accept the known HA restore API error, before the first disconnect."""
+    if entry.state == ConfigEntryState.SETUP_RETRY:
+        transition = "setup retry"
+    else:
+        assert entry.state == ConfigEntryState.LOADED
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        coordinator = entry.runtime_data.coordinator
+        async with asyncio.timeout(8):
+            while coordinator.last_update_success:
+                await asyncio.sleep(0.03)
+        assert isinstance(coordinator.last_exception, AttributeError)
+        transition = "loaded, failed poll"
+    assert "in _range_entity_sources" in caplog.text
+    assert "AttributeError: 'RestoreStateData' object has no attribute 'last_states'" in caplog.text
+    (ROOT / "transition.txt").write_text(transition)
+    if entry.state == ConfigEntryState.LOADED:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
     root = ROOT
     stage = STAGE
     fixed = stage in ("initial", "historical", "return", "fixed", "fixed-rollback")
     waves = WAVES.get(stage)
-    plan = json.loads((root / "stress.json").read_text()) if stage == "stress" else None
-    fixed = fixed or bool(waves) or stage in ("partial", "stress")
+    plan = (
+        json.loads((root / "stress.json").read_text())
+        if stage in ("stress", "historical-stress", "historical-intact")
+        else None
+    )
+    fixed = fixed or bool(waves) or bool(plan) or stage == "partial"
     count = (30 if stage == "baseline" else 31) if stage else 2
     sources = [f"02:00:00:00:{i:02x}:00" for i in range(1, count + 1)]
 
@@ -257,6 +287,9 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
             send(scanners, 0, stamp)
         assert await async_setup_component(hass, DOMAIN, {})
         await hass.async_block_till_done()
+        if stage == "historical-stress":
+            await check_historical_failure(hass, entry, ready, caplog)
+            return
         assert entry.state == ConfigEntryState.LOADED
         for near in range(2):
             if near:
@@ -271,6 +304,9 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
                 if fixed:
                     if not near and plan:
                         await stress_reconnects(hass, c, scanners, connect, disconnect, sources, plan)
+                        if stage == "historical-intact":
+                            assert await hass.config_entries.async_unload(entry.entry_id)
+                            return
                     if not near and waves:
                         with monkeypatch.context() as visibility:
                             if stage == "metadata":

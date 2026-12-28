@@ -13,6 +13,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = "e9685c9f63d33079a9b918d56e37257d751b357d976e829a42ce8d17083aaa9d"
+INTERMEDIATE = "d83f1d28f137477d748018983f438236630ce8b09e6192a118cce8031a2dbc56"
 HISTORICAL = "d4448e3ab8e3a0573fb61c7f51713b8b59e3b9a0503669da118937b1c84f8cb9"
 KEY = "bermuda.measurement_toolkit.tracking"
 
@@ -44,7 +45,33 @@ def stress_plan(seed, cycles):
     return {"seed": seed, "order": order, "missing": damaged[:split], "incomplete": damaged[split:], "steps": steps}
 
 
-def run(baseline, candidate, historical=None, *, late=False, reconnect=False, seed=None, cycles=8):
+def install(archive, root):
+    component = root / "custom_components" / "bermuda"
+    if component.exists():
+        shutil.rmtree(component)
+    with ZipFile(archive) as package:
+        assert package.testzip() is None
+        package.extractall(component)
+
+
+def compare_releases(root, baseline, intermediate, historical, stage):
+    """Fork the same v1.0.7 checkpoint before any target can rewrite it."""
+    for version, archive, digest in (
+        ("1.0.7", baseline, BASELINE),
+        ("1.0.8", intermediate, INTERMEDIATE),
+        ("1.0.9", historical, HISTORICAL),
+    ):
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+        with TemporaryDirectory() as tmp:
+            clone = Path(tmp) / "ha"
+            shutil.copytree(root, clone, ignore=shutil.ignore_patterns("custom_components", "__pycache__"))
+            install(archive, clone)
+            print(f"Testing {stage} from {archive.name}", flush=True)
+            subprocess.run([sys.executable, "upgrade.py", stage], cwd=clone, check=True)
+            print(f"v{version} {stage}: {(clone / 'transition.txt').read_text()}", flush=True)
+
+
+def run(baseline, candidate, historical=None, *, late=False, reconnect=False, seed=None, cycles=8, compare=None):
     assert hashlib.sha256(baseline.read_bytes()).hexdigest() == BASELINE
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -95,18 +122,14 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False, se
         saved = [f"02:00:00:00:{i:02x}:00" for i in range(1, first_count + 1)]
         identities = {s: {"unique_id": s, "entity_id_address": s} for s in saved}
         store.write_text(json.dumps({"key": KEY, "version": 1, "minor_version": 1, "data": {"identities": identities}}))
-        component = root / "custom_components" / "bermuda"
         for stage, archive in stages:
-            if component.exists():
-                shutil.rmtree(component)
-            with ZipFile(archive) as package:
-                assert package.testzip() is None
-                package.extractall(component)
             if first_count == 31:
                 assert json.loads(store.read_text())["data"]["identities"] == identities
             # Leave the HA registries untouched. Only edit the temporary toolkit
             # payload, preserving the envelope and all other saved data.
             if stage in ("partial", "combined", "single", "batch", "metadata", "stress"):
+                if stage == "stress" and compare:
+                    compare_releases(root, baseline, *compare, "historical-intact")
                 payload = json.loads(store.read_text())
                 records = payload["data"]["identities"]
                 if stage == "stress":
@@ -121,6 +144,9 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False, se
                     # Same missing record, arriving alone or in a group.
                     del records[saved[30]]
                 store.write_text(json.dumps(payload))
+            if stage == "stress" and compare:
+                compare_releases(root, baseline, *compare, "historical-stress")
+            install(archive, root)
             print(f"Testing {stage} from {archive.name}", flush=True)
             subprocess.run([sys.executable, "upgrade.py", stage], cwd=root, check=True)
             after = json.loads(store.read_text())["data"]["identities"]
@@ -160,7 +186,10 @@ if __name__ == "__main__":
         mode.add_argument("--reconnect", action="store_true")
         mode.add_argument("--seed", type=int, help="Replay a randomized 31-proxy stress sequence")
         parser.add_argument("--cycles", type=int, default=8)
+        parser.add_argument("--compare", type=Path, nargs=2, metavar=("V108", "V109"))
         args = parser.parse_args()
+        if args.compare and args.seed is None:
+            parser.error("--compare requires --seed")
         if args.seed is not None and (args.historical or args.cycles < 2):
             parser.error("--seed requires baseline, candidate and at least two cycles")
         if args.reconnect and args.historical:
