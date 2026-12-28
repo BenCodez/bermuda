@@ -68,7 +68,10 @@ class DurableToolkitStore(Store[dict]):
     async def _async_handle_write_data(self, *_args: Any) -> None:
         """Keep core's write lifecycle but propagate failures and drain cancelled I/O."""
         async with self._write_lock:
-            self._manager.async_invalidate(self.key)
+            if hasattr(self, "_io"):
+                self._io.async_invalidate_cache()
+            else:
+                self._manager.async_invalidate(self.key)
             self._async_cleanup_delay_listener()
             self._async_cleanup_final_write_listener()
             if self._data is None:
