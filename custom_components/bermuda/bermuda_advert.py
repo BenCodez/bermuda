@@ -130,7 +130,9 @@ class BermudaAdvert:
         # We might get called without there being a new advert to process, so
         # exit quickly if that's the case (ideally we will catch it earlier in future)
         #
-        if scanner_device is not self.scanner_device:
+        # A reconnect can restore remote timestamps on the same BermudaDevice
+        # before calculate_data refreshes the cached scanner metadata.
+        if scanner_device is not self.scanner_device or self.scanner_sends_stamps != scanner_device.is_remote_scanner:
             _LOGGER.debug(
                 "Replacing stale scanner device %s with %s", self.scanner_device.__repr__(), scanner_device.__repr__()
             )

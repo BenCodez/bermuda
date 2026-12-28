@@ -108,12 +108,58 @@ async def reconnect_waves(hass, c, scanners, connect, disconnect, sources, count
         assert len(trackers) == 5 and all(t.state == "home" for t in trackers)
 
 
+async def stress_reconnects(hass, c, scanners, connect, disconnect, sources, plan):
+    """Exercise scheduled polls, including those occurring during a staggered join."""
+    failures = []
+
+    def observe():
+        if not c.last_update_success:
+            failures.append(repr(c.last_exception))
+
+    remove = c.async_add_listener(observe)
+    try:
+        for n, step in enumerate([{}, *plan["steps"]]):
+            context = (plan["seed"], n, step)
+            print("Stress wave", context, flush=True)
+            await asyncio.sleep(step.get("delay_ms", 0) / 1000)
+            for i in step.get("drop", []):
+                disconnect(i)
+            for i in step.get("join", []):
+                await asyncio.sleep(step["gap_ms"] / 1000)
+                connect(i, replace=i in step["replace"])
+            scanners.sort(key=lambda radio: radio.source)
+            expected = {r.source.lower() for r in scanners}
+            stamp = monotonic_time_coarse() - 0.02
+            previous = c.stamp_last_update
+            send(scanners, 0, stamp)
+            async with asyncio.timeout(8):
+                while not failures and c.stamp_last_update == previous:
+                    await asyncio.sleep(0.03)
+            await hass.async_block_till_done()
+            assert not failures, (context, failures)
+            assert c.scanner_list == expected and c.count_active_scanners() == len(expected), context
+            trackers = hass.states.async_all("device_tracker")
+            assert len(trackers) == 5 and all(t.state == "home" for t in trackers), context
+            assert all(hass.states.get(name).state.isdigit() for name in GLOBAL_COUNTS), context
+            rows = snapshot_observations(async_get_advert_snapshot(hass))
+            fresh = {
+                (r["scanner_id"], r["device_id"])
+                for r in rows
+                if r["filtered_distance"] and r["filtered_distance"] > 0 and abs(r["stamp"] - stamp) < 0.01
+            }
+            assert fresh == {(source, tag) for source in expected for tag in (*TAGS, ALIAS)}, context
+        assert expected == set(sources)
+    finally:
+        remove()
+
+
 async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
     root = ROOT
     stage = STAGE
     fixed = stage in ("initial", "historical", "return", "fixed", "fixed-rollback")
     waves = WAVES.get(stage)
-    fixed = fixed or bool(waves) or stage == "partial"
+    plan = json.loads((root / "stress.json").read_text()) if stage == "stress" else None
+    fixed = fixed or bool(waves) or stage in ("partial", "stress")
     count = (30 if stage == "baseline" else 31) if stage else 2
     sources = [f"02:00:00:00:{i:02x}:00" for i in range(1, count + 1)]
 
@@ -166,34 +212,37 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
                 registry.async_update_device(device.id, area_id=area.id)
             registry_ids[source] = device.id
 
-        radios = []
-        unregister = []
+        radios = {}
+        unregister = {}
 
-        def connect():
-            i = len(scanners)
-            if i == len(radios):
+        def connect(i=None, *, replace=False):
+            if i is None:
+                i = len(scanners)
+            assert i not in unregister
+            if i not in radios or replace:
                 address = sources[i].upper()
-                radios.append(BaseHaRemoteScanner(address, address))
+                radios[i] = BaseHaRemoteScanner(address, address)
                 stack.callback(radios[i].async_setup())
-            # Re-register the original object with unchanged source and device ID.
             scanner = radios[i]
-            release = ExitStack()
-            stack.callback(release.close)
+            release = stack.enter_context(ExitStack())
             release.callback(bluetooth.async_register_scanner(hass, scanner))
-            unregister.append(release)
+            unregister[i] = release
             scanners.append(scanner)
 
-        def disconnect():
-            unregister.pop().close()
-            scanners.pop()
+        def disconnect(i=None):
+            if i is None:
+                i = len(scanners) - 1
+            unregister.pop(i).close()
+            scanners.remove(radios[i])
 
-        for _ in range(waves[0] if waves else count):
-            connect()
+        for i in plan["order"] if plan else range(waves[0] if waves else count):
+            connect(i)
+        scanners.sort(key=lambda radio: radio.source)
         # Restrict the real HA manager to the fixture radios, excluding the default test adapter.
         manager = bluetooth.api._get_manager(hass)
 
         def current():
-            return [scanner for scanner in manager.async_current_scanners() if scanner in radios]
+            return [scanner for scanner in manager.async_current_scanners() if scanner in radios.values()]
 
         monkeypatch.setattr(
             "custom_components.bermuda.coordinator._get_manager",
@@ -220,6 +269,8 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
                 await asyncio.wait_for(ready.wait(), timeout=10)
                 assert c.member_uuids and c.company_uuids
                 if fixed:
+                    if not near and plan:
+                        await stress_reconnects(hass, c, scanners, connect, disconnect, sources, plan)
                     if not near and waves:
                         with monkeypatch.context() as visibility:
                             if stage == "metadata":
@@ -308,13 +359,13 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
                 data[type(reg).__name__] = reg._data_to_save()
             (root / "registries.json").write_text(json_dumps(data))
         with monkeypatch.context() as clock:
-            clock.setattr(bermuda_device, "monotonic_time_coarse", lambda: stamp + 60)
+            clock.setattr(bermuda_device, "monotonic_time_coarse", lambda: packet_stamp + 60)
             await c.async_refresh()
             assert all(c.devices[tag].zone == "not_home" for tag in TAGS)
         assert await hass.config_entries.async_unload(entry.entry_id)
         if stage:
             assert entry.options == json.loads(config.read_text())
-            if waves or stage in ("upgrade", "restart", "fixed", "partial"):
+            if waves or plan or stage in ("upgrade", "restart", "fixed", "partial"):
                 assert "Bermuda toolkit cleanup failed" not in caplog.text
         else:
             assert set(hass_storage[c.toolkit.store.key]["data"]["identities"]) == set(sources)

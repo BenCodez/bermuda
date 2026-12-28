@@ -123,7 +123,7 @@ jobs:
   tracking-upgrade:
     name: Tracking ZIP upgrade and rollback (HA 2026.12.2)
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
         with:
@@ -153,3 +153,10 @@ jobs:
       - name: Check staggered reconnects and partial toolkit recovery with 31 existing proxies
         run: |
           .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --reconnect
+      - name: Stress all 31 proxies with a reproducible reconnect schedule
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --seed 31001 --cycles 16
+      - name: Rotate the longer stress schedule daily
+        if: github.event_name == 'schedule'
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --seed "$GITHUB_RUN_ID" --cycles 32

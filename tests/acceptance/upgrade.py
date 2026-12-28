@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,34 @@ HISTORICAL = "d4448e3ab8e3a0573fb61c7f51713b8b59e3b9a0503669da118937b1c84f8cb9"
 KEY = "bermuda.measurement_toolkit.tracking"
 
 
-def run(baseline, candidate, historical=None, *, late=False, reconnect=False):
+def stress_plan(seed, cycles):
+    """Generate the whole schedule up front so async timing cannot alter later choices."""
+    rng = random.Random(seed)
+    order = list(range(31))
+    rng.shuffle(order)
+    damaged = rng.sample(order, rng.randint(2, 30))
+    split = rng.randrange(1, len(damaged))
+    steps = []
+    # Guarantee each receiver drops at least once, then draw arbitrary subsets.
+    coverage = order.copy()
+    rng.shuffle(coverage)
+    for cycle in range(cycles):
+        if cycle < 2:
+            down = coverage[cycle::2]
+        else:
+            down = rng.sample(order, rng.randint(1, 30))
+        steps.append({"drop": down.copy()})
+        rng.shuffle(down)
+        while down:
+            batch = [down.pop() for _ in range(rng.randint(1, len(down)))]
+            steps.append({"join": batch, "replace": rng.sample(batch, rng.randint(0, len(batch)))})
+    for step in steps:
+        step["delay_ms"] = rng.choice([0, 5, 30, 120, 400, 950, 1100])
+        step["gap_ms"] = rng.choice([0, 1, 5, 15])
+    return {"seed": seed, "order": order, "missing": damaged[:split], "incomplete": damaged[split:], "steps": steps}
+
+
+def run(baseline, candidate, historical=None, *, late=False, reconnect=False, seed=None, cycles=8):
     assert hashlib.sha256(baseline.read_bytes()).hexdigest() == BASELINE
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -30,7 +58,17 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False):
         shutil.copy(Path(__file__), root / "upgrade.py")
         store = root / ".storage" / KEY
         store.parent.mkdir()
-        if reconnect:
+        if seed is not None:
+            plan = stress_plan(seed, cycles)
+            (root / "stress.json").write_text(json.dumps(plan))
+            print(
+                f"Replay --seed {seed} --cycles {cycles}: {len(plan['missing'])} missing, "
+                f"{len(plan['incomplete'])} incomplete, {len(plan['steps'])} waves, "
+                f"{sum(len(step.get('join', [])) for step in plan['steps'])} reconnects",
+                flush=True,
+            )
+            stages = [("initial", baseline), ("stress", candidate), ("fixed", candidate), ("fixed-rollback", baseline)]
+        elif reconnect:
             stages = [
                 ("initial", baseline),
                 ("waves", candidate),
@@ -53,7 +91,7 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False):
             ]
         else:
             stages = [("baseline", baseline), ("upgrade", candidate), ("restart", candidate), ("rollback", baseline)]
-        first_count = 31 if historical or reconnect else 30
+        first_count = 31 if historical or reconnect or seed is not None else 30
         saved = [f"02:00:00:00:{i:02x}:00" for i in range(1, first_count + 1)]
         identities = {s: {"unique_id": s, "entity_id_address": s} for s in saved}
         store.write_text(json.dumps({"key": KEY, "version": 1, "minor_version": 1, "data": {"identities": identities}}))
@@ -68,10 +106,15 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False):
                 assert json.loads(store.read_text())["data"]["identities"] == identities
             # Leave the HA registries untouched. Only edit the temporary toolkit
             # payload, preserving the envelope and all other saved data.
-            if stage in ("partial", "combined", "single", "batch", "metadata"):
+            if stage in ("partial", "combined", "single", "batch", "metadata", "stress"):
                 payload = json.loads(store.read_text())
                 records = payload["data"]["identities"]
-                if stage in ("partial", "combined"):
+                if stage == "stress":
+                    for i in plan["missing"]:
+                        del records[saved[i]]
+                    for i in plan["incomplete"]:
+                        del records[saved[i]]["unique_id" if i % 2 else "entity_id_address"]
+                elif stage in ("partial", "combined"):
                     del records[saved[10]]
                     del records[saved[28]]["entity_id_address"]
                 else:
@@ -115,7 +158,11 @@ if __name__ == "__main__":
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--late", action="store_true")
         mode.add_argument("--reconnect", action="store_true")
+        mode.add_argument("--seed", type=int, help="Replay a randomized 31-proxy stress sequence")
+        parser.add_argument("--cycles", type=int, default=8)
         args = parser.parse_args()
+        if args.seed is not None and (args.historical or args.cycles < 2):
+            parser.error("--seed requires baseline, candidate and at least two cycles")
         if args.reconnect and args.historical:
             parser.error("--reconnect only needs the baseline and candidate ZIPs")
         run(**vars(args))
