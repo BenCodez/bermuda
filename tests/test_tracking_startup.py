@@ -43,6 +43,7 @@ WAVES = {
     "combined": (8, 19, 31, 19, 25, 31),
     "single": (30, 31),
     "batch": (8, 31),
+    "metadata": (8, 31),
 }
 
 
@@ -220,7 +221,26 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
                 assert c.member_uuids and c.company_uuids
                 if fixed:
                     if not near and waves:
-                        await reconnect_waves(hass, c, scanners, connect, disconnect, sources, waves)
+                        with monkeypatch.context() as visibility:
+                            if stage == "metadata":
+                                # Keep the device ID and connection unchanged. Only delay
+                                # discovery by connection until the radio is already active.
+                                lookup = registry.async_get_devices
+                                delayed_id = registry_ids[sources[-1]]
+
+                                def visible_devices(*args, **kwargs):
+                                    return [d for d in lookup(*args, **kwargs) if d.id != delayed_id]
+
+                                visibility.setattr(registry, "async_get_devices", visible_devices)
+                            await reconnect_waves(hass, c, scanners, connect, disconnect, sources, waves)
+                        if stage == "metadata":
+                            assert c.devices[sources[-1]].entry_id is None
+                            assert sources[-1] not in c.toolkit._identities
+                            hass.bus.async_fire(
+                                "device_registry_updated", {"action": "create", "device_id": delayed_id}
+                            )
+                            await hass.async_block_till_done()
+                            await reconnect_waves(hass, c, scanners, connect, disconnect, sources, (31, 31))
                     if not near and (root / "late").exists():
                         send(scanners, near, monotonic_time_coarse() - 0.25)
                     # Allow the HA scheduler and Bluetooth callbacks to drive startup.

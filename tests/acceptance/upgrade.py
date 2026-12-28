@@ -38,6 +38,7 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False):
                 ("combined", candidate),
                 ("single", candidate),
                 ("batch", candidate),
+                ("metadata", candidate),
                 ("fixed", candidate),
                 ("fixed-rollback", baseline),
             ]
@@ -67,7 +68,7 @@ def run(baseline, candidate, historical=None, *, late=False, reconnect=False):
                 assert json.loads(store.read_text())["data"]["identities"] == identities
             # Leave the HA registries untouched. Only edit the temporary toolkit
             # payload, preserving the envelope and all other saved data.
-            if stage in ("partial", "combined", "single", "batch"):
+            if stage in ("partial", "combined", "single", "batch", "metadata"):
                 payload = json.loads(store.read_text())
                 records = payload["data"]["identities"]
                 if stage in ("partial", "combined"):
