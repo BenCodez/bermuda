@@ -119,3 +119,45 @@ jobs:
           node-version: "24"
       - name: Toolkit panel behavior tests
         run: node --test tests/frontend/toolkit.test.mjs
+
+  tracking-upgrade:
+    name: Tracking ZIP upgrade and rollback (HA 2026.12.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: "0.12.22"
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+      - name: Install isolated matching-core test dependencies
+        run: |
+          uv venv .tracking --python 3.14
+          uv pip install --python .tracking/bin/python --override tests/acceptance/core.txt -r tests/acceptance/requirements.txt
+      - name: Exercise packaged integration across fresh HA processes
+        run: |
+          curl --fail --location --retry 3 https://github.com/BenCodez/bermuda/releases/download/v1.0.7/bermuda.zip -o "$RUNNER_TEMP/baseline.zip"
+          python scripts/build_release.py v1.0.10rc1 "$RUNNER_TEMP/candidate.zip"
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip"
+      - name: Replay v1.0.7 to v1.0.9 and rollback with 31 unchanged proxies
+        run: |
+          curl --fail --location --retry 3 https://github.com/BenCodez/bermuda/releases/download/v1.0.9/bermuda.zip -o "$RUNNER_TEMP/historical.zip"
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" "$RUNNER_TEMP/historical.zip"
+      - name: Repeat the 31-proxy replay with advertisements arriving after startup
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" "$RUNNER_TEMP/historical.zip" --late
+      - name: Check staggered reconnects and partial toolkit recovery with 31 existing proxies
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --reconnect
+      - name: Compare three releases and stress the candidate from one 31-proxy checkpoint
+        run: |
+          curl --fail --location --retry 3 https://github.com/BenCodez/bermuda/releases/download/v1.0.8/bermuda.zip -o "$RUNNER_TEMP/intermediate.zip"
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --seed 31001 --cycles 16 --compare "$RUNNER_TEMP/intermediate.zip" "$RUNNER_TEMP/historical.zip"
+      - name: Rotate the longer stress schedule daily
+        if: github.event_name == 'schedule'
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --seed "$GITHUB_RUN_ID" --cycles 32 --compare "$RUNNER_TEMP/intermediate.zip" "$RUNNER_TEMP/historical.zip"

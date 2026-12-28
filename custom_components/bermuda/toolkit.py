@@ -600,13 +600,16 @@ class ToolkitManager:
 
     def _range_entity_sources(self) -> dict[str, set[str]]:
         """Require exact current or restored source attributes; neighboring MACs are not proof."""
-        stored = restore_state.async_get(self.hass).last_states
+        restore = restore_state.async_get(self.hass)
+        get_stored = getattr(restore, "async_get_stored_state", None)
+        if get_stored is None:
+            get_stored = restore.last_states.get
         sources: dict[str, set[str]] = {}
         for entity in er.async_entries_for_config_entry(er.async_get(self.hass), self.entry.entry_id):
             identity = self._range_entity_identity(entity.entity_id)
             if identity is None:
                 continue
-            previous = stored.get(entity.entity_id)
+            previous = get_stored(entity.entity_id)
             for state in (self.hass.states.get(entity.entity_id), previous.state if previous else None):
                 source = state.attributes.get("area_scanner_mac") if state else None
                 if isinstance(source, str) and source:

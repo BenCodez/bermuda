@@ -148,3 +148,17 @@ def test_repr(bermuda_advert):
     """Test __repr__ method."""
     repr_str = repr(bermuda_advert)
     assert repr_str == "aa:bb:cc:dd:ee:ff__Mock Scanner"
+
+
+@pytest.mark.parametrize("rssi", [-70, -64])
+def test_first_remote_packet_after_reconnect(bermuda_advert, mock_scanner_device, mock_advertisement_data, rssi):
+    """The first packet after a demotion uses the remote clock even at unchanged RSSI."""
+    mock_scanner_device.is_remote_scanner = False
+    bermuda_advert.calculate_data()
+    assert not bermuda_advert.scanner_sends_stamps
+    mock_scanner_device.is_remote_scanner = True
+    mock_scanner_device.async_as_scanner_get_stamp.return_value = 127.5
+    mock_advertisement_data.rssi = rssi
+    bermuda_advert.update_advertisement(mock_advertisement_data, mock_scanner_device)
+    assert bermuda_advert.stamp == 127.5
+    assert bermuda_advert.rssi == rssi

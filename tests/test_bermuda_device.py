@@ -68,6 +68,26 @@ def test_async_as_scanner_init(bermuda_scanner, mock_scanner):
     assert bermuda_scanner.is_remote_scanner is False
 
 
+def test_same_scanner_reconnect(bermuda_scanner, mock_coordinator, mock_remote_scanner):
+    """A re-registered HA scanner object must rejoin the roster and refresh its timestamps."""
+    address = "02:00:00:00:00:01"
+    mock_remote_scanner.discovered_device_timestamps = {address: 10.0}
+    with patch.object(bermuda_scanner, "async_as_scanner_resolve_device_entries") as resolve:
+        bermuda_scanner.async_as_scanner_init(mock_remote_scanner)
+        assert bermuda_scanner.async_as_scanner_get_stamp(address) == 10.0
+        bermuda_scanner.async_as_scanner_nolonger()
+        assert not bermuda_scanner.is_scanner
+        assert bermuda_scanner.async_as_scanner_get_stamp(address) is None
+        mock_remote_scanner.discovered_device_timestamps = {address: 20.0}
+        bermuda_scanner.async_as_scanner_init(mock_remote_scanner)
+        bermuda_scanner.async_as_scanner_init(mock_remote_scanner)
+        assert bermuda_scanner.is_scanner and bermuda_scanner.is_remote_scanner
+        assert bermuda_scanner.async_as_scanner_get_stamp(address) == 20.0
+        assert resolve.call_count == 2
+        mock_coordinator.scanner_list_del.assert_called_once_with(bermuda_scanner)
+        assert mock_coordinator.scanner_list_add.call_count == 2
+
+
 def test_async_as_scanner_init_force_rereads_registry_entries(bermuda_scanner, mock_coordinator, mock_scanner):
     """A forced init on a known scanner re-reads its registry entries.
 

@@ -262,6 +262,10 @@ class BermudaDevice:
         """Call when this device is unregistered as a BaseHaScanner."""
         self._is_scanner = False
         self._is_remote_scanner = False
+        # HA may register the same scanner object again. Drop its inactive
+        # binding so the next init restores the roster and remote timestamps.
+        self._hascanner = None
+        self.stamps = {}
         self._coordinator.scanner_list_del(self)
 
     def async_as_scanner_init(self, ha_scanner: BaseHaScanner, *, force: bool = False):
