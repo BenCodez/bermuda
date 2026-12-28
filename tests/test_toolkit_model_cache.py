@@ -76,6 +76,53 @@ async def test_batch_cache_matches_uncached_models_and_separates_owner_and_scann
     ]
 
 
+async def test_batch_shares_only_unprofiled_owners_with_same_receiver_and_power(model_runtime, monkeypatch):
+    """Ordinary devices can share radio models without sharing packet histories."""
+    manager = model_runtime.manager
+    source = _ModelAdvert(device="aa:bb:cc:dd:00:01", power=-58.0)
+    other = _ModelAdvert(device="aa:bb:cc:dd:00:02", power=-58.0)
+    custom = _ModelAdvert(device="aa:bb:cc:dd:00:03", power=-58.0)
+    fixed = _ModelAdvert(device="aa:bb:cc:dd:00:04", power=-58.0)
+    different_power = _ModelAdvert(device="aa:bb:cc:dd:00:05", power=-63.0)
+    other_scanner = _ModelAdvert(device=other.device_address, scanner="aa:bb:cc:dd:ee:13", power=-58.0)
+    manager.settings["beacon_profiles"][custom.device_address] = {
+        "reference_power": -67.0,
+        "reference_power_verified": True,
+    }
+    manager.settings["fixed_references"][fixed.device_address] = {"reference_power": -69.0}
+    manager.settings["receiver_profiles"][other_scanner.scanner_address] = {"attenuation": 2.0}
+    adverts = (source, other, custom, fixed, different_power, other_scanner)
+    uncached = [manager.effective_advert_model(advert) for advert in adverts]
+    original = toolkit_module.effective_model
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(args[2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(toolkit_module, "effective_model", counted)
+    with manager.advert_model_batch():
+        models = [manager.effective_advert_model(advert) for advert in adverts]
+        assert models == uncached
+        assert models[0] is models[1]
+        assert all(model is not models[0] for model in models[2:])
+        # Owner changes during metadevice preparation must choose its own profile.
+        manager._owners[source] = custom.device_address
+        assert manager.effective_advert_model(source) is models[2]
+        manager._owners[source] = other.device_address
+        assert manager.effective_advert_model(source) is models[1]
+        source.ref_power = -63.0
+        assert manager.effective_advert_model(source) is models[4]
+        assert len(manager._advert_models) == 5
+    assert len(calls) == 5
+    assert manager._advert_models is None
+    # A later batch must use newly adopted settings, not the earlier shared result.
+    manager.settings["beacon_profiles"][other.device_address] = {"reference_power": -72.0}
+    with manager.advert_model_batch():
+        assert manager.effective_advert_model(other)["reference_power"] == -72.0
+        assert manager.effective_advert_model(other) is not models[1]
+
+
 async def test_batch_normalizes_legacy_power_and_reads_options_profiles_freshly(model_runtime, monkeypatch):
     """Only a same-batch model is reused; changing radio inputs gets a new model."""
     state = model_runtime
