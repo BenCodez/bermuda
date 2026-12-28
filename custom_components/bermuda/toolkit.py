@@ -203,7 +203,7 @@ class ToolkitManager:
         self._states: dict[tuple[str, str], FilterState] = {}
         self._quality: dict[tuple[str, str], dict] = {}
         self._owners: dict[Any, str] = {}
-        self._advert_models: dict[tuple[str, str, float], dict] | None = None
+        self._advert_models: dict[tuple[str, str | None, float], dict] | None = None
         self._suggestions: dict[str, dict] = {}
         self.engine = CalibrationEngine()
         self.fingerprints = FingerprintModel()
@@ -660,14 +660,20 @@ class ToolkitManager:
         owner = _candidate_identity(device_id or self._device_id(advert))
         device_power = getattr(advert, "ref_power", 0.0)
         models = self._advert_models
+        settings = self.settings
         if models is not None:
             # Options and profiles are applied outside this synchronous batch.
-            # Metadevice preparation can change ownership or the advert's power.
-            key = (scanner_id, owner, device_power if finite_number(device_power) else 0.0)
+            # The owner only affects resolution if it has an individual profile
+            # or fixed reference. Otherwise identical scanner/power inputs have
+            # identical read-only models, even across distinct physical devices.
+            # Keep the exact scanner ID: a case variant may resolve differently.
+            cache_owner = (
+                owner if owner in settings["beacon_profiles"] or owner in settings["fixed_references"] else None
+            )
+            key = (scanner_id, cache_owner, device_power if finite_number(device_power) else 0.0)
             if (cached := models.get(key)) is not None:
                 return cached
         options = self.coordinator.options
-        settings = self.settings
         fixed = settings["fixed_references"].get(owner)
         beacon_profile = None
         if fixed is not None and "reference_power" in fixed:
