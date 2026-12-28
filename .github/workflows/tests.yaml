@@ -150,3 +150,6 @@ jobs:
       - name: Repeat the 31-proxy replay with advertisements arriving after startup
         run: |
           .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" "$RUNNER_TEMP/historical.zip" --late
+      - name: Check staggered reconnects and partial toolkit recovery with 31 existing proxies
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" --reconnect
