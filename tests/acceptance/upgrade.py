@@ -11,13 +11,16 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = "e9685c9f63d33079a9b918d56e37257d751b357d976e829a42ce8d17083aaa9d"
+HISTORICAL = "d4448e3ab8e3a0573fb61c7f51713b8b59e3b9a0503669da118937b1c84f8cb9"
 KEY = "bermuda.measurement_toolkit.tracking"
 
 
-def run(baseline, candidate):
+def run(baseline, candidate, historical=None, *, late=False):
     assert hashlib.sha256(baseline.read_bytes()).hexdigest() == BASELINE
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
+        if late:
+            (root / "late").touch()
         tests = root / "tests"
         tests.mkdir()
         for name in ("__init__.py", "conftest.py", "const.py", "test_tracking_startup.py"):
@@ -26,22 +29,31 @@ def run(baseline, candidate):
         shutil.copy(Path(__file__), root / "upgrade.py")
         store = root / ".storage" / KEY
         store.parent.mkdir()
-        # A pre-existing installation knows 30 scanners. A new proxy joins at upgrade.
-        saved = {f"02:00:00:00:{i:02x}:00": None for i in range(1, 31)}
+        if historical:
+            assert hashlib.sha256(historical.read_bytes()).hexdigest() == HISTORICAL
+            stages = [
+                ("initial", baseline),
+                ("historical", historical),
+                ("return", baseline),
+                ("fixed", candidate),
+                ("fixed-rollback", baseline),
+            ]
+            first_count = 31
+        else:
+            stages = [("baseline", baseline), ("upgrade", candidate), ("restart", candidate), ("rollback", baseline)]
+            first_count = 30
+        saved = [f"02:00:00:00:{i:02x}:00" for i in range(1, first_count + 1)]
         identities = {s: {"unique_id": s, "entity_id_address": s} for s in saved}
         store.write_text(json.dumps({"key": KEY, "version": 1, "minor_version": 1, "data": {"identities": identities}}))
         component = root / "custom_components" / "bermuda"
-        for stage, archive in (
-            ("baseline", baseline),
-            ("upgrade", candidate),
-            ("restart", candidate),
-            ("rollback", baseline),
-        ):
+        for stage, archive in stages:
             if component.exists():
                 shutil.rmtree(component)
             with ZipFile(archive) as package:
                 assert package.testzip() is None
                 package.extractall(component)
+            if historical:
+                assert json.loads(store.read_text())["data"]["identities"] == identities
             print(f"Testing {stage} from {archive.name}", flush=True)
             subprocess.run([sys.executable, "upgrade.py", stage], cwd=root, check=True)
             after = json.loads(store.read_text())["data"]["identities"]
@@ -69,7 +81,8 @@ def stage_test(stage):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3:
-        run(Path(sys.argv[1]), Path(sys.argv[2]))
+    if len(sys.argv) >= 3:
+        late = sys.argv[-1] == "--late"
+        run(*map(Path, sys.argv[1:-1] if late else sys.argv[1:]), late=late)
     else:
         stage_test(sys.argv[1])

@@ -2,16 +2,18 @@
 
 import asyncio
 import json
-from pathlib import Path
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BaseHaRemoteScanner
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.helpers import area_registry, device_registry, floor_registry
+from homeassistant.helpers import area_registry, device_registry, entity_registry, floor_registry
+from homeassistant.helpers.json import json_dumps
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -30,6 +32,31 @@ ALIAS = "11" * 16 + "_1_1"
 LOAD = BermudaDataUpdateCoordinator.async_load_manufacturer_ids
 READ = Store._async_load
 WRITE = Store._async_write_data
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STAGE = (ROOT / "stage.txt").read_text() if (ROOT / "upgrade.py").exists() and (ROOT / "stage.txt").exists() else None
+REGISTRIES = (device_registry, entity_registry, area_registry, floor_registry)
+
+
+@pytest.fixture
+def load_registries(monkeypatch):
+    """The HA fixture normally forces empty stores. Feed its real loaders the last process's data."""
+    if STAGE and (ROOT / "registries.json").exists():
+        saved = json.loads((ROOT / "registries.json").read_text())
+        for cls in (
+            device_registry.DeviceRegistry,
+            entity_registry.EntityRegistry,
+            area_registry.AreaRegistry,
+            floor_registry.FloorRegistry,
+        ):
+
+            async def load(registry, original=cls._async_load, data=saved[cls.__name__]):
+                with patch.object(registry._store, "async_load", AsyncMock(return_value=data)):
+                    await original(registry)
+
+            monkeypatch.setattr(cls, "_async_load", load)
+    return True
 
 
 async def test_store_io_invalidation(hass, hass_storage, monkeypatch):
@@ -53,9 +80,9 @@ def send(scanners, near, stamp):
 
 
 async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
-    root = Path(__file__).resolve().parents[1]
-    stage_file = root / "stage.txt"
-    stage = stage_file.read_text() if stage_file.exists() and (root / "upgrade.py").exists() else None
+    root = ROOT
+    stage = STAGE
+    fixed = stage in ("initial", "historical", "return", "fixed", "fixed-rollback")
     count = (30 if stage == "baseline" else 31) if stage else 2
     sources = [f"02:00:00:00:{i:02x}:00" for i in range(1, count + 1)]
 
@@ -80,24 +107,33 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
     options = {**MOCK_OPTIONS, CONF_DEVICES: [*TAGS, ALIAS]}
     if stage:
         config = root / "options.json"
-        if stage == "baseline":
+        if stage in ("baseline", "initial"):
             config.write_text(json.dumps(options))
         assert json.loads(config.read_text()) == options
         options = json.loads(config.read_text())
     entry = MockConfigEntry(domain=DOMAIN, options=options, title="Bermuda", entry_id="tracking")
     entry.add_to_hass(hass)
-    proxy = MockConfigEntry(domain="bluetooth")
+    proxy = MockConfigEntry(domain="bluetooth", entry_id="proxies")
     proxy.add_to_hass(hass)
     registry = device_registry.async_get(hass)
     scanners = []
+    registry_ids = {}
+    path = root / "scanner_ids.json"
+    saved_ids = json.loads(path.read_text()) if fixed and stage != "initial" else {}
     with ExitStack() as stack:
         for i, source in enumerate(sources):
-            floor = floor_registry.async_get(hass).async_create(f"Level {i}")
-            area = area_registry.async_get(hass).async_create(f"Room {i}", floor_id=floor.floor_id)
-            device = registry.async_get_or_create(
-                config_entry_id=proxy.entry_id, connections={("bluetooth", source.upper())}, name=f"Proxy {i}"
-            )
-            registry.async_update_device(device.id, area_id=area.id)
+            if fixed and stage != "initial":
+                device = registry.async_get(saved_ids[source])
+                assert ("bluetooth", source.upper()) in device.connections
+                assert device is not None and device.area_id == f"room_{i}"
+            else:
+                floor = floor_registry.async_get(hass).async_create(f"Level {i}")
+                area = area_registry.async_get(hass).async_create(f"Room {i}", floor_id=floor.floor_id)
+                device = registry.async_get_or_create(
+                    config_entry_id=proxy.entry_id, connections={("bluetooth", source.upper())}, name=f"Proxy {i}"
+                )
+                registry.async_update_device(device.id, area_id=area.id)
+            registry_ids[source] = device.id
             scanner = BaseHaRemoteScanner(source.upper(), source.upper())
             stack.callback(scanner.async_setup())
             stack.callback(bluetooth.async_register_scanner(hass, scanner))
@@ -106,25 +142,64 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
             "custom_components.bermuda.coordinator._get_manager",
             lambda hass: SimpleNamespace(async_current_scanners=lambda: scanners),
         )
-        stamp = monotonic_time_coarse() - 2
-        send(scanners, 0, stamp)
+        if fixed:
+            if stage == "initial":
+                path.write_text(json.dumps(registry_ids))
+            assert registry_ids == json.loads(path.read_text())
+        stamp = monotonic_time_coarse() - (0.5 if fixed else 2)
+        if not fixed or not (root / "late").exists():
+            send(scanners, 0, stamp)
         assert await async_setup_component(hass, DOMAIN, {})
         await hass.async_block_till_done()
         assert entry.state == ConfigEntryState.LOADED
         for near in range(2):
             if near:
                 ready.clear()
-                send(scanners, near, stamp + 1)
+                send(scanners, near, monotonic_time_coarse() - 0.3 if fixed else stamp + 1)
                 assert await hass.config_entries.async_reload(entry.entry_id)
             c = entry.runtime_data.coordinator
             if stage:
                 await hass.async_block_till_done()
                 await asyncio.wait_for(ready.wait(), timeout=10)
                 assert c.member_uuids and c.company_uuids
-                await c.async_refresh()
+                if fixed:
+                    if not near and (root / "late").exists():
+                        send(scanners, near, monotonic_time_coarse() - 0.25)
+                    # Allow the HA scheduler and Bluetooth callbacks to drive startup.
+                    # A forced refresh here could hide an entry stuck after setup.
+                    async with asyncio.timeout(8):
+                        while c.last_update_success and (
+                            not c.stamp_last_update
+                            or len(hass.states.async_all("device_tracker")) != 5
+                            or not all(t.state == "home" for t in hass.states.async_all("device_tracker"))
+                            or len(snapshot_observations(async_get_advert_snapshot(hass))) != 5 * count
+                        ):
+                            await asyncio.sleep(0.05)
+                    assert c.last_update_success and c.stamp_last_update
+                    await hass.async_block_till_done()
+                    assert c.toolkit._identities == {
+                        source: {"unique_id": source, "entity_id_address": source} for source in sources
+                    }
+                    for source in sources:
+                        assert c.devices[source].entry_id == registry_ids[source]
+                        assert c.devices[source].unique_id == source
+                    counts = ("sensor.bermuda_global_active_proxy_count", "sensor.bermuda_global_total_device_count")
+                    assert all(hass.states.get(name).state.isdigit() for name in counts)
+                    # Global entities cache the initial value for one minute. Advance
+                    # only their reporting clock; do not age the Bluetooth packets.
+                    with patch(
+                        "custom_components.bermuda.entity.monotonic_time_coarse",
+                        return_value=monotonic_time_coarse() + 61,
+                    ):
+                        c.async_update_listeners()
+                    assert int(hass.states.get(counts[0]).state) == count
+                    assert int(hass.states.get(counts[1]).state) == len(c.devices)
+                else:
+                    await c.async_refresh()
             assert c.last_update_success and c.count_active_scanners() == count
             for delta in (0.1, 0.2):
-                send(scanners, near, stamp + near + delta)
+                packet_stamp = monotonic_time_coarse() - 0.25 + delta if fixed else stamp + near + delta
+                send(scanners, near, packet_stamp)
                 await c.async_refresh()
                 await hass.async_block_till_done()
                 assert c.last_update_success
@@ -137,11 +212,23 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
                 assert 0 < device.area_distance < 20
             trackers = hass.states.async_all("device_tracker")
             assert len(trackers) == 5 and all(t.state == "home" for t in trackers)
+            if fixed:
+                tracker_ids = {t.entity_id: c.er.async_get(t.entity_id).id for t in trackers}
+                tracker_path = root / "tracker_ids.json"
+                if stage == "initial" and not near:
+                    tracker_path.write_text(json.dumps(tracker_ids))
+                assert tracker_ids == json.loads(tracker_path.read_text())
             snapshot = async_get_advert_snapshot(hass)
             assert len(snapshot["scanners"]) == count
             rows = snapshot_observations(snapshot)
             assert len(rows) == 5 * count
-            assert all(row["filtered_distance"] > 0 and row["stamp"] > stamp + near for row in rows)
+            assert all(row["filtered_distance"] > 0 and abs(row["stamp"] - packet_stamp) < 0.01 for row in rows)
+        if fixed:
+            data = {}
+            for module in REGISTRIES:
+                reg = module.async_get(hass)
+                data[type(reg).__name__] = reg._data_to_save()
+            (root / "registries.json").write_text(json_dumps(data))
         with monkeypatch.context() as clock:
             clock.setattr(bermuda_device, "monotonic_time_coarse", lambda: stamp + 60)
             await c.async_refresh()
@@ -149,7 +236,7 @@ async def test_tracking_startup(hass, monkeypatch, hass_storage, caplog):
         assert await hass.config_entries.async_unload(entry.entry_id)
         if stage:
             assert entry.options == json.loads(config.read_text())
-            if stage in ("upgrade", "restart"):
+            if stage in ("upgrade", "restart", "fixed"):
                 assert "Bermuda toolkit cleanup failed" not in caplog.text
         else:
             assert set(hass_storage[c.toolkit.store.key]["data"]["identities"]) == set(sources)

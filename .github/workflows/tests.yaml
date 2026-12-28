@@ -143,3 +143,10 @@ jobs:
           curl --fail --location --retry 3 https://github.com/BenCodez/bermuda/releases/download/v1.0.7/bermuda.zip -o "$RUNNER_TEMP/baseline.zip"
           python scripts/build_release.py v1.0.10rc1 "$RUNNER_TEMP/candidate.zip"
           .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip"
+      - name: Replay v1.0.7 to v1.0.9 and rollback with 31 unchanged proxies
+        run: |
+          curl --fail --location --retry 3 https://github.com/BenCodez/bermuda/releases/download/v1.0.9/bermuda.zip -o "$RUNNER_TEMP/historical.zip"
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" "$RUNNER_TEMP/historical.zip"
+      - name: Repeat the 31-proxy replay with advertisements arriving after startup
+        run: |
+          .tracking/bin/python tests/acceptance/upgrade.py "$RUNNER_TEMP/baseline.zip" "$RUNNER_TEMP/candidate.zip" "$RUNNER_TEMP/historical.zip" --late
