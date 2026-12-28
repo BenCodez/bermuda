@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import random
 import shutil
@@ -56,11 +57,14 @@ def install(archive, root):
 
 def compare_releases(root, baseline, intermediate, historical, stage):
     """Fork the same v1.0.7 checkpoint before any target can rewrite it."""
-    for version, archive, digest in (
+    targets = (
         ("1.0.7", baseline, BASELINE),
         ("1.0.8", intermediate, INTERMEDIATE),
         ("1.0.9", historical, HISTORICAL),
-    ):
+    )
+
+    def replay(target):
+        version, archive, digest = target
         assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
         with TemporaryDirectory() as tmp:
             clone = Path(tmp) / "ha"
@@ -68,7 +72,23 @@ def compare_releases(root, baseline, intermediate, historical, stage):
             install(archive, clone)
             print(f"Testing {stage} from {archive.name}", flush=True)
             subprocess.run([sys.executable, "upgrade.py", stage], cwd=clone, check=True)
-            print(f"v{version} {stage}: {(clone / 'transition.txt').read_text()}", flush=True)
+            return (clone / "transition.txt").read_text()
+
+    # Each process owns its copy of the registries and toolkit. Run the three
+    # real-time schedules concurrently to keep the daily job bounded.
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        results = list(pool.map(replay, targets))
+    if stage == "historical-intact":
+        traces = [json.loads(result) for result in results]
+        for n, counts in enumerate(zip(*traces, strict=True)):
+            if len(set(counts)) != 1:
+                print(f"First differing fresh pair counts at wave {n} (v1.0.7/8/9): {counts}", flush=True)
+                break
+        else:
+            print("Identical fresh pair counts across all release waves", flush=True)
+    else:
+        for (version, _, _), result in zip(targets, results, strict=True):
+            print(f"v{version} {stage}: {result}", flush=True)
 
 
 def run(baseline, candidate, historical=None, *, late=False, reconnect=False, seed=None, cycles=8, compare=None):

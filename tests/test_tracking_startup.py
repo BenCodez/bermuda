@@ -111,6 +111,8 @@ async def reconnect_waves(hass, c, scanners, connect, disconnect, sources, count
 async def stress_reconnects(hass, c, scanners, connect, disconnect, sources, plan):
     """Exercise scheduled polls, including those occurring during a staggered join."""
     failures = []
+    demoted = set()
+    fresh_counts = []
 
     def observe():
         if not c.last_update_success:
@@ -137,13 +139,14 @@ async def stress_reconnects(hass, c, scanners, connect, disconnect, sources, pla
                     await asyncio.sleep(0.03)
             await hass.async_block_till_done()
             assert not failures, (context, failures)
-            if STAGE == "historical-intact" and "join" in step:
-                # Before the fix only replacement scanner objects rejoined the roster.
-                reused = {sources[i] for i in step["join"] if i not in step["replace"]}
-                assert c.scanner_list == expected - reused, context
-                (ROOT / "transition.txt").write_text(f"wave {n}, missing {sorted(reused)}")
-                return
-            assert c.scanner_list == expected and c.count_active_scanners() == len(expected), context
+            joining = {sources[i] for i in step.get("join", [])}
+            if STAGE == "historical-intact":
+                # Released versions retain the demoted binding until HA
+                # replaces the scanner object, even across multiple cycles.
+                demoted.update(sources[i] for i in step.get("drop", []))
+                demoted.difference_update(sources[i] for i in step.get("replace", []))
+            roster = expected - demoted
+            assert c.scanner_list == roster and c.count_active_scanners() == len(roster), context
             trackers = hass.states.async_all("device_tracker")
             assert len(trackers) == 5 and all(t.state == "home" for t in trackers), context
             assert all(hass.states.get(name).state.isdigit() for name in GLOBAL_COUNTS), context
@@ -153,8 +156,18 @@ async def stress_reconnects(hass, c, scanners, connect, disconnect, sources, pla
                 for r in rows
                 if r["filtered_distance"] and r["filtered_distance"] > 0 and abs(r["stamp"] - stamp) < 0.01
             }
-            assert fresh == {(source, tag) for source in expected for tag in (*TAGS, ALIAS)}, context
+            pairs = {(source, tag) for source in expected for tag in (*TAGS, ALIAS)}
+            if STAGE == "historical-intact":
+                # A scheduled poll during a join can refresh the cached clock
+                # mode before the first packet. Always require steady receivers.
+                assert fresh <= pairs, context
+                assert all(source in demoted | joining for source, _ in pairs - fresh), context
+                fresh_counts.append(len(fresh))
+            else:
+                assert fresh == pairs, context
         assert expected == set(sources)
+        if STAGE == "historical-intact":
+            (ROOT / "transition.txt").write_text(json.dumps(fresh_counts))
     finally:
         remove()
 
