@@ -1825,8 +1825,15 @@ class ToolkitManager:
         elif target.new_stamp != source.stamp:
             target.new_stamp = None
 
-    def prepare_update(self) -> None:
-        """Give simultaneous tracked aliases independent outputs from one physical reading."""
+    @staticmethod
+    def _replace_advert_reference(device: Any, pair: tuple, advert: Any, target: Any) -> None:
+        """Replace an advert view without leaving the selected area pointing at the old view."""
+        device.adverts[pair] = target
+        if getattr(device, "area_advert", None) is advert:
+            device.area_advert = target
+
+    def _group_advert_entries(self) -> dict:
+        """Collect source references in encounter order, with compact singleton groups."""
         configured = {public_device_id(key).lower() for key in self.coordinator.options.get(CONF_DEVICES, [])}
         groups = {}
         for key, device in self.coordinator.devices.items():
@@ -1834,21 +1841,50 @@ class ToolkitManager:
             tracked = getattr(device, "create_sensor", False) or owner.lower() in configured
             for pair, advert in getattr(device, "adverts", {}).items():
                 source = getattr(advert, "_source_advert", advert)
-                groups.setdefault(source, []).append((device, pair, advert, owner, tracked))
+                # Most physical readings have one owner. Keep their entry directly
+                # and allocate a list only when another reference shares the source.
+                entry = (device, pair, advert, owner, tracked)
+                group = groups.get(source)
+                if group is None:
+                    groups[source] = entry
+                elif isinstance(group, list):
+                    group.append(entry)
+                else:
+                    # Grow from empty just as the ordinary list path does:
+                    # a third reference then needs no capacity expansion.
+                    shared = []
+                    shared.append(group)
+                    shared.append(entry)
+                    groups[source] = shared
+        return groups
+
+    def prepare_update(self) -> None:
+        """Give simultaneous tracked aliases independent outputs from one physical reading."""
+        groups = self._group_advert_entries()
         previous = self._owners
         owners = {}
         outputs = []
         refresh_raw = set()
-        for source, entries in groups.items():
-            tracked = {owner: (device, advert) for device, _pair, advert, owner, selected in entries if selected}
+        for source, group in groups.items():
             source_owner = public_device_id(source.device_address)
-            primary = source_owner if source_owner in tracked else next(iter(tracked), source_owner)
+            primary_device = None
+            is_shared = isinstance(group, list)
+            if is_shared:
+                tracked = {owner: (device, advert) for device, _pair, advert, owner, selected in group if selected}
+                has_tracked = bool(tracked)
+                primary = source_owner if source_owner in tracked else next(iter(tracked), source_owner)
+                surviving = tracked[primary][1] if has_tracked else source
+                if len(tracked) > 1:
+                    primary_device = tracked[primary][0]
+            else:
+                device, pair, advert, owner, has_tracked = group
+                primary = owner if has_tracked else source_owner
+                surviving = advert if has_tracked else source
             old_model = self.effective_advert_model(source)
             if previous.get(source, source_owner) != primary:
                 refresh_raw.add(source)
             # If an independent alias becomes the sole owner, preserve its
             # accepted output rather than restoring the other owner's pipeline.
-            surviving = tracked.get(primary, (None, source))[1]
             if surviving is not source and getattr(surviving, "_source_advert", None) is source:
                 refresh_raw.add(source)
                 old_model = self.effective_advert_model(surviving)
@@ -1861,15 +1897,23 @@ class ToolkitManager:
                 ):
                     value = getattr(surviving, field)
                     setattr(source, field, list(value) if isinstance(value, list) else value)
-            if tracked:
+            if has_tracked:
                 owners[source] = primary
-                if len(tracked) > 1:
-                    source.ref_power = tracked[primary][0].ref_power
+                if primary_device is not None:
+                    source.ref_power = primary_device.ref_power
             outputs.append((source, old_model))
-            views = {}
-            for device, pair, advert, owner, selected in entries:
+            if not is_shared:
+                # A single reference always points back to the physical source;
+                # no new derived view or per-group view dictionary is needed.
+                if advert is not source:
+                    self._replace_advert_reference(device, pair, advert, source)
+                continue
+            views = None
+            for device, pair, advert, owner, selected in group:
                 target = source
                 if selected and owner != primary:
+                    if views is None:
+                        views = {}
                     target = views.get(owner)
                     if target is None:
                         target = advert if getattr(advert, "_source_advert", None) is source else copy(source)
@@ -1886,9 +1930,7 @@ class ToolkitManager:
                         outputs.append((target, view_model))
                         views[owner] = target
                 if advert is not target:
-                    device.adverts[pair] = target
-                    if getattr(device, "area_advert", None) is advert:
-                        device.area_advert = target
+                    self._replace_advert_reference(device, pair, advert, target)
         self._owners = owners
         for advert, old_model in outputs:
             new_model = self.effective_advert_model(advert)
