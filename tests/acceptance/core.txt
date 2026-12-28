@@ -1,0 +1,4 @@
+# Exact core pins override the older pytest plugin's test constraints only in this job.
+homeassistant==2026.12.2
+aiohasupervisor==0.11.0
+sqlalchemy==2.1.9
